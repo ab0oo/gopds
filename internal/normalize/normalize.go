@@ -491,3 +491,75 @@ func sanitizeSeriesName(raw string) string {
 	}
 	return name
 }
+
+// titleByAuthorRe and titleDashAuthorRe match the two shapes in which an
+// author's name ends up inside a title: appended after "by", or prefixed
+// before a dash. Both are filename conventions that leaked into metadata.
+var (
+	titleByAuthorRe   = regexp.MustCompile(`(?i)^(.+?)[\s,]+by\s+([^,;]+?)\s*$`)
+	titleDashAuthorRe = regexp.MustCompile(`^(.+?)\s+-\s+(.+)$`)
+)
+
+// StripAuthorFromTitle removes the author's own name from a title.
+//
+// "First by Ali Hazelwood" and "Andre Norton - Shadow Hawk" are both the
+// filename convention leaking into dc:title, and they show up in the UI as
+// exactly the redundancy they are. The author must be known and must actually
+// match the phrase being removed, which is what separates this from guessing:
+// "Tiger by the Tail" keeps its tail because John Ringo is not in it.
+//
+// The title is returned unchanged whenever the rule cannot be applied safely.
+func StripAuthorFromTitle(title, author string) string {
+	t := collapseSpace(title)
+	a := collapseSpace(author)
+	if t == "" || a == "" {
+		return title
+	}
+
+	if m := titleByAuthorRe.FindStringSubmatch(t); m != nil {
+		if rest := strings.TrimSpace(m[1]); rest != "" && phraseIsAuthor(m[2], a) {
+			return rest
+		}
+	}
+	if m := titleDashAuthorRe.FindStringSubmatch(t); m != nil {
+		if rest := strings.TrimSpace(m[2]); rest != "" && phraseIsAuthor(m[1], a) {
+			return rest
+		}
+	}
+	return title
+}
+
+// phraseIsAuthor reports whether phrase names the given author. It demands at
+// least two words and near-total overlap, so a single incidental word cannot
+// trigger a strip.
+func phraseIsAuthor(phrase, author string) bool {
+	pt := nameTokens(phrase)
+	if len(pt) < 2 {
+		return false
+	}
+	at := nameTokens(author)
+	if len(at) == 0 {
+		return false
+	}
+	matched := 0
+	for tok := range pt {
+		if _, ok := at[tok]; ok {
+			matched++
+		}
+	}
+	return float64(matched)/float64(len(pt)) >= 0.75
+}
+
+// nameTokens reduces a name to comparable lowercase word stems, dropping
+// punctuation so "Philip K. Dick" and "philip k dick" agree.
+func nameTokens(s string) map[string]struct{} {
+	out := map[string]struct{}{}
+	for _, w := range strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9')
+	}) {
+		if w != "" {
+			out[w] = struct{}{}
+		}
+	}
+	return out
+}

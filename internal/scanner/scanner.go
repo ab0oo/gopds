@@ -885,6 +885,13 @@ func (s *Scanner) Start(root string) error {
 		titleRes := normalize.Title(meta.Title,
 			metaContentByName(meta, "calibre:series"),
 			metaContentByName(meta, "calibre:series_index"))
+		// The author's own name appended to its title ("First by Ali
+		// Hazelwood") is a filename convention that leaked into metadata; it
+		// can only be removed once the author is known.
+		if stripped := normalize.StripAuthorFromTitle(titleRes.Title, authorRes.Value); stripped != titleRes.Title {
+			titleRes.Title = stripped
+			titleRes.Changed = true
+		}
 		if authorRes.Changed || titleRes.Changed {
 			stats.Normalized++
 		}

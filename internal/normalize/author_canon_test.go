@@ -75,3 +75,56 @@ func TestAuthorLeavesNonInitialsAlone(t *testing.T) {
 		}
 	}
 }
+
+// The author's name leaking into its own title is a filename convention that
+// reached dc:title. It shows in the UI as plain redundancy.
+func TestStripAuthorFromTitle(t *testing.T) {
+	cases := []struct{ title, author, want string }{
+		// The real instances found in the library.
+		{"First by Ali Hazelwood", "Ali Hazelwood", "First"},
+		{"The Hanging Stranger Eleven Stories by Philip K. Dick", "Philip K. Dick",
+			"The Hanging Stranger Eleven Stories"},
+		{"Dead Hand by Isaac Asimov", "Isaac Asimov", "Dead Hand"},
+		{"Andre Norton - Shadow Hawk", "Andre Norton", "Shadow Hawk"},
+		// Punctuation and spelling differences must not prevent the match.
+		{"Youth, by Isaac Asimov", "Isaac Asimov", "Youth"},
+		{"Nightfall by Isaac  Asimov", "isaac asimov", "Nightfall"},
+
+		// "by" that is part of the title, not an attribution.
+		{"Tiger by the Tail", "John Ringo", "Tiger by the Tail"},
+		{"Death by Black Hole", "Neil deGrasse Tyson", "Death by Black Hole"},
+		{"Gone by Midnight", "Jane Harper", "Gone by Midnight"},
+		// A different person's name must not be stripped.
+		{"Douglas Adams's Starship Titanic", "Terry Jones", "Douglas Adams's Starship Titanic"},
+		{"The Hanging Stranger by Philip K. Dick", "Isaac Asimov",
+			"The Hanging Stranger by Philip K. Dick"},
+		// A dash that separates title parts rather than author from title.
+		{"Shadow Hawk - Special Edition", "Andre Norton", "Shadow Hawk - Special Edition"},
+		// Never strip the whole title away.
+		{"Ali Hazelwood", "Ali Hazelwood", "Ali Hazelwood"},
+		{"by Isaac Asimov", "Isaac Asimov", "by Isaac Asimov"},
+		// A single shared word is not enough.
+		{"Youth by Youth", "Youth Collective", "Youth by Youth"},
+		// No author known: nothing to strip against.
+		{"First by Ali Hazelwood", "", "First by Ali Hazelwood"},
+	}
+	for _, c := range cases {
+		if got := StripAuthorFromTitle(c.title, c.author); got != c.want {
+			t.Errorf("StripAuthorFromTitle(%q, %q) = %q, want %q", c.title, c.author, got, c.want)
+		}
+	}
+}
+
+func TestStripAuthorFromTitleIsIdempotent(t *testing.T) {
+	for _, c := range [][2]string{
+		{"First by Ali Hazelwood", "Ali Hazelwood"},
+		{"Andre Norton - Shadow Hawk", "Andre Norton"},
+		{"Tiger by the Tail", "John Ringo"},
+	} {
+		once := StripAuthorFromTitle(c[0], c[1])
+		twice := StripAuthorFromTitle(once, c[1])
+		if once != twice {
+			t.Errorf("%q -> %q -> %q: not idempotent", c[0], once, twice)
+		}
+	}
+}
