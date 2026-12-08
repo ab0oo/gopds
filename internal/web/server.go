@@ -325,6 +325,7 @@ func (s *Server) Router() http.Handler {
 	r.Get("/api/admin/proposals", s.requireAuth(s.HandlePendingProposals))
 	r.Post("/api/admin/enrich/apply", s.requireAuth(s.HandleEnrichApply))
 	r.Get("/api/admin/capabilities", s.requireAuth(s.HandleCapabilities))
+	r.Get("/api/admin/rate-limits", s.requireAuth(s.HandleRateLimits))
 	r.Get("/api/admin/review", s.requireAuth(s.HandleReviewQueue))
 	r.Post("/api/admin/review/{id}/resolve", s.requireAuth(s.HandleReviewResolve))
 	r.Put("/api/admin/review/{id}/lock", s.requireAuth(s.HandleReviewLock))
@@ -1049,7 +1050,7 @@ func (s *Server) HandleOpenLibrarySearch(w http.ResponseWriter, r *http.Request)
 		gbByISBN, err := s.fetchGoogleBooks(client, "isbn:"+isbn, 4, "googlebooks:isbn")
 		if err == nil {
 			results = append(results, gbByISBN...)
-		} else if !errors.Is(err, errGoogleBooksPaused) {
+		} else if !isRatePaused(err) {
 			log.Printf("google books isbn lookup failed (%s): %v", isbn, err)
 		}
 	}
@@ -1058,14 +1059,14 @@ func (s *Server) HandleOpenLibrarySearch(w http.ResponseWriter, r *http.Request)
 		olSearch, err := s.searchOpenLibrary(client, q, 8)
 		if err == nil {
 			results = append(results, olSearch...)
-		} else {
+		} else if !isRatePaused(err) {
 			log.Printf("open library search failed (%s): %v", q, err)
 		}
 
 		gbSearch, err := s.fetchGoogleBooks(client, q, 6, "googlebooks:search")
 		if err == nil {
 			results = append(results, gbSearch...)
-		} else if !errors.Is(err, errGoogleBooksPaused) {
+		} else if !isRatePaused(err) {
 			log.Printf("google books search failed (%s): %v", q, err)
 		}
 	}
@@ -1075,12 +1076,23 @@ func (s *Server) HandleOpenLibrarySearch(w http.ResponseWriter, r *http.Request)
 		results = results[:20]
 	}
 
+	// An empty result set during a rate limit is a throttle, not an absence;
+	// answer 429 so the caller can retry rather than conclude nothing exists.
+	if len(results) == 0 {
+		if notices := rateNotices(); len(notices) > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(notices[0].RetryAfterS))
+			w.Header().Set("X-RateLimit-Source", notices[0].Source)
+			http.Error(w, rateNoticeText(), http.StatusTooManyRequests)
+			return
+		}
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(metadataSearchPayload{
 		NumFound: len(results),
 		Query:    q,
 		Results:  results,
-		Notice:   googleBooks.Notice(),
+		Notice:   rateNoticeText(),
 	})
 }
 
@@ -1091,7 +1103,7 @@ func (s *Server) searchOpenLibrary(client *http.Client, q string, limit int) ([]
 	openLibraryURL := "https://openlibrary.org/search.json?limit=" + strconv.Itoa(limit) + "&q=" + url.QueryEscape(q)
 
 	var decoded openLibrarySearchResponse
-	if err := fetchJSON(client, openLibraryURL, &decoded); err != nil {
+	if err := fetchOpenLibraryJSON(client, openLibraryURL, &decoded); err != nil {
 		return nil, err
 	}
 
@@ -1145,7 +1157,7 @@ func (s *Server) fetchOpenLibraryByISBN(client *http.Client, isbn string) (*meta
 
 	editionURL := "https://openlibrary.org/isbn/" + url.PathEscape(isbn) + ".json"
 	var edition openLibraryEditionResponse
-	if err := fetchJSON(client, editionURL, &edition); err != nil {
+	if err := fetchOpenLibraryJSON(client, editionURL, &edition); err != nil {
 		return nil, err
 	}
 
@@ -1194,7 +1206,7 @@ func (s *Server) fetchOpenLibraryWork(client *http.Client, workKey string) (*ope
 
 	workURL := "https://openlibrary.org" + workKey + ".json"
 	var work openLibraryWorkResponse
-	if err := fetchJSON(client, workURL, &work); err != nil {
+	if err := fetchOpenLibraryJSON(client, workURL, &work); err != nil {
 		return nil, err
 	}
 	return &work, nil
@@ -1745,7 +1757,11 @@ func (s *Server) HandleOnlineCoverCandidates(w http.ResponseWriter, r *http.Requ
 	// Open Library ISBN cover tends to be high quality when ISBN is available.
 	if isbn != "" {
 		ol := fmt.Sprintf("https://covers.openlibrary.org/b/isbn/%s-L.jpg?default=false", url.PathEscape(isbn))
-		if ok := remoteImageReachable(client, ol); ok {
+		ok, rateErr := remoteImageReachable(client, ol)
+		if rateErr != nil {
+			log.Printf("[covers.online] rate limited book_id=%d: %v", book.ID, rateErr)
+		}
+		if ok {
 			candidates = append(candidates, makeRemoteCoverCandidate(
 				ol,
 				fmt.Sprintf("Open Library ISBN %s", isbn),
@@ -1818,13 +1834,27 @@ func (s *Server) HandleOnlineCoverCandidates(w http.ResponseWriter, r *http.Requ
 	candidates = rankAndFilterOnlineCovers(client, candidates)
 	log.Printf("[covers.online] lookup done book_id=%d total_candidates=%d", book.ID, len(candidates))
 
+	// A rate limit that leaves us with nothing is reported as a throttle, not
+	// as "this book has no cover art anywhere".
+	notices := rateNotices()
+	if len(candidates) == 0 && len(notices) > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(notices[0].RetryAfterS))
+		w.Header().Set("X-RateLimit-Source", notices[0].Source)
+		http.Error(w, rateNoticeText(), http.StatusTooManyRequests)
+		return
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(struct {
 		BookID     int              `json:"book_id"`
 		Candidates []coverCandidate `json:"candidates"`
+		Notice     string           `json:"notice,omitempty"`
+		RateLimits []rateNotice     `json:"rate_limits,omitempty"`
 	}{
 		BookID:     book.ID,
 		Candidates: candidates,
+		Notice:     rateNoticeText(),
+		RateLimits: notices,
 	})
 }
 
@@ -1902,6 +1932,9 @@ func (s *Server) HandleUpdateCover(w http.ResponseWriter, r *http.Request) {
 	var zipPath string
 	if req.ImageURL != "" {
 		raw, err = fetchAllowedRemoteImage(req.ImageURL)
+		if writeRatePaused(w, err) {
+			return
+		}
 		if err != nil {
 			http.Error(w, fmt.Sprintf("Failed to fetch remote cover: %v", err), http.StatusUnprocessableEntity)
 			return
@@ -2149,7 +2182,7 @@ func fetchWikipediaCoverCandidates(client *http.Client, bookTitle, author string
 
 	opensearchURL := "https://en.wikipedia.org/w/api.php?action=opensearch&format=json&namespace=0&limit=" + strconv.Itoa(limit) + "&search=" + url.QueryEscape(bookTitle)
 	var raw wikiOpenSearchResponse
-	if err := fetchJSON(client, opensearchURL, &raw); err != nil {
+	if err := fetchWikipediaJSON(client, opensearchURL, &raw); err != nil {
 		firstErr = err
 	} else if len(raw) >= 2 {
 		if titlesAny, ok := raw[1].([]any); ok {
@@ -2163,7 +2196,7 @@ func fetchWikipediaCoverCandidates(client *http.Client, bookTitle, author string
 
 	searchURL := "https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&srnamespace=0&srlimit=" + strconv.Itoa(limit) + "&srsearch=" + url.QueryEscape(strings.TrimSpace(bookTitle+" "+author))
 	var search wikiSearchResponse
-	if err := fetchJSON(client, searchURL, &search); err != nil {
+	if err := fetchWikipediaJSON(client, searchURL, &search); err != nil {
 		if firstErr != nil {
 			return nil, firstErr
 		}
@@ -2191,7 +2224,7 @@ func fetchWikipediaCoverCandidates(client *http.Client, bookTitle, author string
 
 		summaryURL := "https://en.wikipedia.org/api/rest_v1/page/summary/" + url.PathEscape(strings.ReplaceAll(title, " ", "_"))
 		var summary wikiSummaryResponse
-		if err := fetchJSON(client, summaryURL, &summary); err != nil {
+		if err := fetchWikipediaJSON(client, summaryURL, &summary); err != nil {
 			continue
 		}
 
@@ -2316,7 +2349,7 @@ func fetchGoogleBookCoverCandidates(client *http.Client, query string, isbn stri
 	for _, q := range queries {
 		var decoded googleBooksResponse
 		if err := fetchGoogleBooksVolumes(client, q, limit, &decoded); err != nil {
-			if errors.Is(err, errGoogleBooksPaused) {
+			if isRatePaused(err) {
 				break
 			}
 			continue
@@ -2358,7 +2391,7 @@ func fetchOpenLibrarySearchCoverCandidates(client *http.Client, query string, li
 	}
 	openLibraryURL := "https://openlibrary.org/search.json?limit=" + strconv.Itoa(limit) + "&q=" + url.QueryEscape(query)
 	var decoded openLibrarySearchResponse
-	if err := fetchJSON(client, openLibraryURL, &decoded); err != nil {
+	if err := fetchOpenLibraryJSON(client, openLibraryURL, &decoded); err != nil {
 		return nil, err
 	}
 
@@ -2450,26 +2483,49 @@ func isAllowedRemoteCoverURL(raw string) bool {
 	return false
 }
 
-func remoteImageReachable(client *http.Client, raw string) bool {
+// remoteImageReachable reports whether a cover URL serves an image.
+//
+// A bare bool used to mean a rate-limited host was indistinguishable from a
+// book with no cover, so candidates vanished with no explanation. The gate now
+// records the refusal and the second return value says so, letting callers
+// stop asking instead of walking the rest of the list.
+func remoteImageReachable(client *http.Client, raw string) (bool, error) {
 	if !isAllowedRemoteCoverURL(raw) {
-		return false
+		return false, nil
+	}
+	if err := coverHostGate.check(); err != nil {
+		return false, err
 	}
 	req, err := http.NewRequest(http.MethodHead, raw, nil)
 	if err != nil {
-		return false
+		return false, nil
 	}
 	applyOutboundHeaders(req)
 	res, err := client.Do(req)
 	if err != nil {
-		return false
+		return false, nil
 	}
 	defer res.Body.Close()
-	return res.StatusCode >= 200 && res.StatusCode < 300
+	if res.StatusCode == http.StatusTooManyRequests {
+		upstream := &upstreamError{Status: res.StatusCode}
+		if secs, convErr := strconv.Atoi(strings.TrimSpace(res.Header.Get("Retry-After"))); convErr == nil && secs > 0 {
+			upstream.RetryAfter = time.Duration(secs) * time.Second
+		}
+		return false, coverHostGate.pause(upstream, "cover HEAD refused")
+	}
+	ok := res.StatusCode >= 200 && res.StatusCode < 300
+	if ok {
+		coverHostGate.succeeded()
+	}
+	return ok, nil
 }
 
 func fetchAllowedRemoteImage(raw string) ([]byte, error) {
 	if !isAllowedRemoteCoverURL(raw) {
 		return nil, fmt.Errorf("remote URL host is not allowed")
+	}
+	if err := coverHostGate.check(); err != nil {
+		return nil, err
 	}
 	client := &http.Client{Timeout: 20 * time.Second}
 	req, err := http.NewRequest(http.MethodGet, raw, nil)
@@ -2482,9 +2538,17 @@ func fetchAllowedRemoteImage(raw string) ([]byte, error) {
 		return nil, err
 	}
 	defer res.Body.Close()
+	if res.StatusCode == http.StatusTooManyRequests {
+		upstream := &upstreamError{Status: res.StatusCode}
+		if secs, convErr := strconv.Atoi(strings.TrimSpace(res.Header.Get("Retry-After"))); convErr == nil && secs > 0 {
+			upstream.RetryAfter = time.Duration(secs) * time.Second
+		}
+		return nil, coverHostGate.pause(upstream, "cover download refused")
+	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return nil, fmt.Errorf("unexpected status: %d", res.StatusCode)
 	}
+	coverHostGate.succeeded()
 	const maxBytes = 10 << 20 // 10MB
 	limited := io.LimitReader(res.Body, maxBytes+1)
 	b, err := io.ReadAll(limited)

@@ -9,6 +9,10 @@
     <script src="app.js" defer></script>
 </head>
 <body>
+    <!-- Shown whenever an upstream (Wikidata, Open Library, Google Books,
+         Wikipedia, cover hosts) is rate limiting us, so an empty lookup is
+         never mistaken for an empty catalogue. -->
+    <div id="rate-limit-banner" class="rate-banner hidden" role="status" aria-live="polite"></div>
     <div class="controls">
         <div class="controls-row">
             <input type="text" id="search" placeholder="Connecting to library...">

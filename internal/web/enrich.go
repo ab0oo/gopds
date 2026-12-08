@@ -30,20 +30,25 @@ const enrichDefaultRateLimit = time.Second
 
 // enrichStatus is the observable state of a background enrichment run.
 type enrichStatus struct {
-	Running     bool      `json:"running"`
-	Phase       string    `json:"phase"`
-	Message     string    `json:"message"`
-	DryRun      bool      `json:"dry_run"`
-	Processed   int       `json:"processed"`
-	Total       int       `json:"total"`
-	Applied     int       `json:"applied"`
-	Queued      int       `json:"queued_for_review"`
-	NoMatch     int       `json:"no_match"`
-	Errors      int       `json:"errors"`
-	Notice      string    `json:"notice,omitempty"`
-	StartedAt   time.Time `json:"started_at,omitempty"`
-	CompletedAt time.Time `json:"completed_at,omitempty"`
-	Error       string    `json:"error,omitempty"`
+	Running   bool   `json:"running"`
+	Phase     string `json:"phase"`
+	Message   string `json:"message"`
+	DryRun    bool   `json:"dry_run"`
+	Processed int    `json:"processed"`
+	Total     int    `json:"total"`
+	Applied   int    `json:"applied"`
+	Queued    int    `json:"queued_for_review"`
+	NoMatch   int    `json:"no_match"`
+	// RateLimited counts books skipped because an upstream refused us. These
+	// are not failures of the book and are deliberately left unstamped, so the
+	// next sweep retries them instead of writing them off for a week.
+	RateLimited int          `json:"rate_limited"`
+	Errors      int          `json:"errors"`
+	Notice      string       `json:"notice,omitempty"`
+	RateNotices []rateNotice `json:"rate_notices,omitempty"`
+	StartedAt   time.Time    `json:"started_at,omitempty"`
+	CompletedAt time.Time    `json:"completed_at,omitempty"`
+	Error       string       `json:"error,omitempty"`
 }
 
 // enrichProposal records a single proposed change, for dry-run reporting and
@@ -129,7 +134,8 @@ func (s *Server) HandleEnrichStatus(w http.ResponseWriter, r *http.Request) {
 	status := e.status
 	e.mu.Unlock()
 	if status.Notice == "" {
-		status.Notice = googleBooks.Notice()
+		status.Notice = rateNoticeText()
+		status.RateNotices = rateNotices()
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -211,17 +217,30 @@ func (s *Server) runEnrichment(limit, offset int, retryAfter time.Duration, appl
 
 		s.enrichOneBook(client, book, apply)
 
-		// Kept on the status so a finished run still says it lacked Google Books.
-		notice := googleBooks.Notice()
+		// Kept on the status so a finished run still says what refused it.
+		notice := rateNoticeText()
+		notices := rateNotices()
 		e.mu.Lock()
 		e.status.Processed++
 		if notice != "" {
 			e.status.Notice = notice
 		}
+		e.status.RateNotices = notices
 		e.mu.Unlock()
+
+		// Every remaining book would be skipped and counted as rate limited,
+		// so stop rather than churn through the library pointlessly.
+		if allMetadataSourcesPaused() {
+			e.finishOK("Stopped: every metadata source is rate limiting us. " + notice)
+			return
+		}
 	}
 
-	e.finishOK("Enrichment complete.")
+	done := "Enrichment complete."
+	if n := rateNoticeText(); n != "" {
+		done += " " + n
+	}
+	e.finishOK(done)
 }
 
 // enrichOneBook looks up a single book and either applies a high-confidence
@@ -229,9 +248,15 @@ func (s *Server) runEnrichment(limit, offset int, retryAfter time.Duration, appl
 func (s *Server) enrichOneBook(client *http.Client, book database.Book, apply bool) {
 	e := s.enrichState()
 
-	// Stamped whatever the outcome, so an unimprovable book drops out of
-	// later sweeps instead of being retried forever.
+	// Stamped so an unimprovable book drops out of later sweeps instead of
+	// being retried forever -- but NOT when an upstream refused us. A rate
+	// limit says nothing about the book, and stamping it would exclude it from
+	// the retry window for a week over a transient quota blip.
+	stamp := true
 	defer func() {
+		if !stamp {
+			return
+		}
 		if err := s.db.MarkEnrichmentAttempted(book.ID, time.Now().UTC()); err != nil {
 			log.Printf("enrich: marking book %d attempted: %v", book.ID, err)
 		}
@@ -256,7 +281,12 @@ func (s *Server) enrichOneBook(client *http.Client, book database.Book, apply bo
 		Identifier: isbn,
 	}
 
-	best, bestConf := s.bestCandidate(client, local, isbn)
+	best, bestConf, rateErr := s.bestCandidate(client, local, isbn)
+	if rateErr != nil {
+		stamp = false
+		e.bump(func(st *enrichStatus) { st.RateLimited++ })
+		return
+	}
 	if best == nil || bestConf == normalize.ConfidenceNone {
 		e.bump(func(st *enrichStatus) { st.NoMatch++ })
 		return
@@ -308,24 +338,41 @@ func (s *Server) enrichOneBook(client *http.Client, book database.Book, apply bo
 }
 
 // bestCandidate queries upstream sources and returns the strongest match.
-func (s *Server) bestCandidate(client *http.Client, local normalize.MatchInput, isbn string) (*metadataCandidate, normalize.Confidence) {
+func (s *Server) bestCandidate(client *http.Client, local normalize.MatchInput, isbn string) (*metadataCandidate, normalize.Confidence, error) {
 	var results []metadataCandidate
+	// Remembered so the caller can tell "upstream refused us" apart from
+	// "upstream has never heard of this book". Collapsing the two is what let
+	// a quota blip look like thousands of unfindable books.
+	var rateErr error
+	note := func(err error) {
+		if rateErr == nil && isRatePaused(err) {
+			rateErr = err
+		}
+	}
 
 	if isbn != "" {
-		if c, err := s.fetchOpenLibraryByISBN(client, isbn); err == nil && c != nil {
+		c, err := s.fetchOpenLibraryByISBN(client, isbn)
+		note(err)
+		if err == nil && c != nil {
 			results = append(results, *c)
 		}
-		if gb, err := s.fetchGoogleBooks(client, "isbn:"+isbn, 3, "googlebooks:isbn"); err == nil {
+		gb, err := s.fetchGoogleBooks(client, "isbn:"+isbn, 3, "googlebooks:isbn")
+		note(err)
+		if err == nil {
 			results = append(results, gb...)
 		}
 	}
 
 	query := strings.TrimSpace(local.Title + " " + local.Author)
 	if query != "" {
-		if ol, err := s.searchOpenLibrary(client, query, 5); err == nil {
+		ol, err := s.searchOpenLibrary(client, query, 5)
+		note(err)
+		if err == nil {
 			results = append(results, ol...)
 		}
-		if gb, err := s.fetchGoogleBooks(client, query, 5, "googlebooks:search"); err == nil {
+		gb, err := s.fetchGoogleBooks(client, query, 5, "googlebooks:search")
+		note(err)
+		if err == nil {
 			results = append(results, gb...)
 		}
 	}
@@ -344,7 +391,11 @@ func (s *Server) bestCandidate(client *http.Client, local normalize.MatchInput, 
 			best = &results[i]
 		}
 	}
-	return best, bestConf
+	// Only report the refusal when it actually cost us an answer.
+	if best == nil && rateErr != nil {
+		return nil, normalize.ConfidenceNone, rateErr
+	}
+	return best, bestConf, nil
 }
 
 // gapFillProposals builds the list of fields that are empty locally and
@@ -600,11 +651,14 @@ func (s *Server) HandleCoverUpgrade(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(struct {
-		DryRun   bool                 `json:"dry_run"`
-		Examined int                  `json:"examined"`
-		Applied  int                  `json:"applied"`
-		Results  []coverUpgradeResult `json:"results"`
-	}{DryRun: !apply, Examined: len(results), Applied: applied, Results: results})
+		DryRun     bool                 `json:"dry_run"`
+		Examined   int                  `json:"examined"`
+		Applied    int                  `json:"applied"`
+		Notice     string               `json:"notice,omitempty"`
+		RateLimits []rateNotice         `json:"rate_limits,omitempty"`
+		Results    []coverUpgradeResult `json:"results"`
+	}{DryRun: !apply, Examined: len(results), Applied: applied,
+		Notice: rateNoticeText(), RateLimits: rateNotices(), Results: results})
 }
 
 func (s *Server) upgradeOneCover(client *http.Client, book database.Book, apply bool) *coverUpgradeResult {
@@ -684,7 +738,12 @@ func (s *Server) gatherOnlineCovers(client *http.Client, bookID int, title, auth
 
 	if isbn != "" {
 		ol := fmt.Sprintf("https://covers.openlibrary.org/b/isbn/%s-L.jpg?default=false", url.PathEscape(isbn))
-		if remoteImageReachable(client, ol) {
+		reachable, err := remoteImageReachable(client, ol)
+		if err != nil {
+			// The host is refusing us; the rest of this book's candidates
+			// would be refused too.
+			log.Printf("cover lookup rate limited: %v", err)
+		} else if reachable {
 			candidates = append(candidates, makeRemoteCoverCandidate(ol, "Open Library ISBN "+isbn, "openlibrary"))
 			seen[ol] = struct{}{}
 		}

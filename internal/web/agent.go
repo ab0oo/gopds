@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -386,6 +387,7 @@ func (s *Server) HandleCapabilities(w http.ResponseWriter, r *http.Request) {
 		PendingTotal    int                  `json:"pending_proposals_total"`
 		PendingByField  map[string]int       `json:"pending_proposals_by_field"`
 		GoogleBooks     string               `json:"google_books_notice"`
+		RateLimits      []rateNotice         `json:"rate_limits"`
 		EnrichRateMS    string               `json:"enrich_rate_ms"`
 		CategorySource  string               `json:"category_source"`
 		PermissionsNote string               `json:"permissions_note"`
@@ -414,8 +416,32 @@ func (s *Server) HandleCapabilities(w http.ResponseWriter, r *http.Request) {
 		PendingTotal:    pendingTotal,
 		PendingByField:  byField,
 		GoogleBooks:     googleBooks.Notice(),
+		RateLimits:      rateNotices(),
 		EnrichRateMS:    strings.TrimSpace(os.Getenv("ENRICH_RATE_MS")),
 		CategorySource:  strings.TrimSpace(os.Getenv("CATEGORY_SOURCE")),
 		PermissionsNote: "EPUB rewrites preserve the file's permission bits but the file becomes owned by the server's uid; mount the library writable by that uid.",
 	})
+}
+
+// HandleRateLimits reports which upstreams are currently refusing us and for
+// how long. Without this a caller cannot tell a quiet library from a throttled
+// one, and neither could the UI.
+func (s *Server) HandleRateLimits(w http.ResponseWriter, r *http.Request) {
+	notices := rateNotices()
+	w.Header().Set("Content-Type", "application/json")
+	if len(notices) > 0 {
+		// Advertise the soonest resume so a polling client can wait it out.
+		soonest := notices[0].RetryAfterS
+		for _, n := range notices[1:] {
+			if n.RetryAfterS < soonest {
+				soonest = n.RetryAfterS
+			}
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(soonest))
+	}
+	_ = json.NewEncoder(w).Encode(struct {
+		Limited bool         `json:"limited"`
+		Notice  string       `json:"notice,omitempty"`
+		Sources []rateNotice `json:"sources"`
+	}{Limited: len(notices) > 0, Notice: rateNoticeText(), Sources: notices})
 }

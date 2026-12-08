@@ -20,6 +20,9 @@ It builds to a single static binary (pure-Go SQLite, no CGO) and ships as a ~21M
   - Book downloads (`/download/{id}`), named `Author - Title.epub` from the book's
     metadata rather than the server's filename
   - Email Book: send a book to a Kindle's Send to Kindle address, when SMTP is configured
+- Upstream rate limits are detected on every source, backed off with escalating
+  waits, and reported to the caller as 429 with `Retry-After` -- never as an
+  empty result. See [Upstream Rate Limits](#upstream-rate-limits).
 - Authenticated admin editing:
   - Live EPUB metadata edit/write, as a full replace (`PUT`) or a partial edit
     (`PATCH`) that only touches the fields you send
@@ -210,6 +213,7 @@ Admin-protected:
 - `GET /api/admin/proposals`
 - `POST /api/admin/enrich/apply`
 - `GET /api/admin/capabilities`
+- `GET /api/admin/rate-limits`
 - `GET /api/admin/review`
 - `POST /api/admin/review/{id}/resolve`
 - `PUT /api/admin/review/{id}/lock`
@@ -399,6 +403,47 @@ library -- after a bulk run, say -- use `POST /api/admin/rescan?force=true`,
 which re-reads and rescores everything without discarding the cover cache the
 way a rebuild does.
 
+## Upstream Rate Limits
+
+Every upstream here -- Wikidata, Open Library, Google Books, Wikipedia and the
+cover art hosts -- can refuse us for rate reasons, and the response is the same
+each time: stop sending, wait at least as long as they asked, and say so.
+
+This is not cosmetic. A swallowed 429 is indistinguishable from "this book is
+not in the upstream catalogue", so a library-wide pass during a quota blip
+silently writes off however much of the library the limit covered.
+
+**What happens on a 429**
+
+- The source is paused and **no further request is sent** until the pause
+  expires. Services that ban clients for ignoring a 429 are not argued with.
+- A `Retry-After` header always wins. Wikidata's query service answers without
+  one, so its body (`"Please retry in 120 seconds"`) is parsed as well. Google
+  Books' daily quota resumes at midnight Pacific rather than after an interval.
+- Without any hint, the wait **escalates per consecutive strike**: 2, 4, 8, 16
+  then 30 minutes. Strikes decay after an hour of good behaviour, so yesterday's
+  throttling does not penalise today's first lookup.
+
+**How you find out**
+
+- Any endpoint whose lookup was refused answers **429 with `Retry-After` and
+  `X-RateLimit-Source`**, rather than an empty result that reads as "nothing
+  found".
+- `GET /api/admin/rate-limits` lists every paused source with its resume time.
+- The enrichment status, cover upgrade, metadata search and online cover
+  responses all carry `notice` and `rate_limits`.
+- The web UI shows a sticky banner naming each limited source with a live
+  countdown, and disables the Wikidata series buttons while Wikidata is paused.
+
+**What it means for a sweep**
+
+- Enrichment counts rate-limited books in their own `rate_limited` field, kept
+  separate from `no_match`.
+- A rate-limited book is **not** stamped as attempted, so the next sweep retries
+  it rather than excluding it from the retry window for a week.
+- When every metadata source is paused the run stops and says so, instead of
+  marching through the rest of the library to no purpose.
+
 ## Automation
 
 `GET /api/admin/capabilities` describes the admin surface in machine-readable
@@ -406,8 +451,8 @@ form: every endpoint with the targets it writes (`epub:metadata`, `epub:cover`,
 `file:cover.jpg`, `cache:data/covers`, `db:books`, ...), whether it supports
 `dry_run`, and whether it is safe to drive in bulk. It also reports the library
 paths, the outstanding proposal counts by field, the configured
-`CATEGORY_SOURCE` and `ENRICH_RATE_MS`, and any active Google Books quota
-notice.
+`CATEGORY_SOURCE` and `ENRICH_RATE_MS`, and any upstream currently rate
+limiting us (`rate_limits`).
 
 It exists because the most important distinctions here are not visible from the
 route names. `POST /api/admin/covers/upgrade` writes the **cover cache** and
