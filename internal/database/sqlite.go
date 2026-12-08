@@ -65,6 +65,35 @@ CREATE TABLE IF NOT EXISTS book_enrichment (
 	last_checked  DATETIME
 );`
 
+// enrich_proposals keeps what an upstream lookup suggested for a book so the
+// suggestion survives the run that produced it. Enrichment used to hold its
+// proposals in memory and discard everything except the description, which
+// meant a caller had to re-run a whole pass to recover data the server had
+// already fetched. One row per (book, field); re-proposing a field replaces it.
+const proposalsTableDDL = `
+CREATE TABLE IF NOT EXISTS enrich_proposals (
+	book_id     INTEGER NOT NULL,
+	field       TEXT NOT NULL,
+	old_value   TEXT NOT NULL DEFAULT '',
+	new_value   TEXT NOT NULL DEFAULT '',
+	source      TEXT NOT NULL DEFAULT '',
+	confidence  TEXT NOT NULL DEFAULT '',
+	proposed_at DATETIME,
+	applied_at  DATETIME,
+	PRIMARY KEY (book_id, field)
+);`
+
+const saveProposalSQL = `
+	INSERT INTO enrich_proposals (book_id, field, old_value, new_value, source, confidence, proposed_at, applied_at)
+	VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+	ON CONFLICT(book_id, field) DO UPDATE SET
+		old_value=excluded.old_value,
+		new_value=excluded.new_value,
+		source=excluded.source,
+		confidence=excluded.confidence,
+		proposed_at=excluded.proposed_at,
+		applied_at=NULL`
+
 const saveEnrichmentSQL = `
 	INSERT INTO book_enrichment (book_id, quality, review_flags, meta_source, cover_source, last_checked)
 	VALUES (?, ?, ?, ?, ?, ?)
@@ -126,7 +155,13 @@ func New(dbPath string) (*DB, error) {
 	if _, err := db.Exec(enrichmentTableDDL); err != nil {
 		return nil, err
 	}
+	if _, err := db.Exec(proposalsTableDDL); err != nil {
+		return nil, err
+	}
 	if err := ensureBooksColumns(db); err != nil {
+		return nil, err
+	}
+	if err := ensureEnrichmentColumns(db); err != nil {
 		return nil, err
 	}
 
@@ -481,6 +516,41 @@ func ensureBooksColumns(db *sql.DB) error {
 	return nil
 }
 
+// ensureEnrichmentColumns adds attempted_at to existing databases. It records
+// when a book was last looked up upstream, so a sweep can skip books it has
+// already tried instead of re-querying the same worst-scoring rows -- and
+// burning upstream quota -- on every pass.
+func ensureEnrichmentColumns(db *sql.DB) error {
+	rows, err := db.Query("PRAGMA table_info(book_enrichment)")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	existing := map[string]struct{}{}
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		existing[strings.ToLower(strings.TrimSpace(name))] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	if _, ok := existing["attempted_at"]; !ok {
+		if _, err := db.Exec("ALTER TABLE book_enrichment ADD COLUMN attempted_at DATETIME"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 const authorInitialExpr = `CASE
 	WHEN trim(coalesce(author, '')) = '' THEN '#'
 	WHEN upper(substr(trim(author), 1, 1)) GLOB '[A-Z]' THEN upper(substr(trim(author), 1, 1))
@@ -780,18 +850,34 @@ func (db *DB) GetQualitySummary() (*QualitySummary, error) {
 // coalescing its quality to 0 would rank it alongside genuinely bad books --
 // so before a scan has scored the library this degenerates into plain book-id
 // order, silently processing arbitrary books instead of the worst ones.
-func (db *DB) GetBooksNeedingWork(limit int) ([]Book, error) {
+// skipAttemptedSince excludes books looked up upstream more recently than the
+// given cutoff; a zero cutoff keeps every book. offset pages deeper into the
+// same ordering so a caller can sweep past books that cannot be improved
+// rather than re-requesting the same head of the queue forever.
+func (db *DB) GetBooksNeedingWork(limit, offset int, skipAttemptedSince time.Time) ([]Book, error) {
 	if limit <= 0 {
 		limit = 50
 	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	where := "e.locked = 0"
+	args := []any{}
+	if !skipAttemptedSince.IsZero() {
+		where += " AND (e.attempted_at IS NULL OR e.attempted_at < ?)"
+		args = append(args, skipAttemptedSince.UTC())
+	}
+	args = append(args, limit, offset)
+
 	rows, err := db.conn.Query(`
 		SELECT b.id, b.path, b.title, b.author, b.description, b.category, b.subcategory,
 		       coalesce(b.series,''), coalesce(b.series_index,''), b.mod_time
 		FROM books b
 		JOIN book_enrichment e ON e.book_id = b.id
-		WHERE e.locked = 0
+		WHERE `+where+`
 		ORDER BY e.quality ASC, b.id ASC
-		LIMIT ?`, limit)
+		LIMIT ? OFFSET ?`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -807,6 +893,162 @@ func (db *DB) GetBooksNeedingWork(limit int) ([]Book, error) {
 		books = append(books, b)
 	}
 	return books, rows.Err()
+}
+
+// MarkEnrichmentAttempted stamps a book as looked up, whether or not the
+// lookup produced anything, so later sweeps can skip it.
+func (db *DB) MarkEnrichmentAttempted(bookID int, when time.Time) error {
+	_, err := db.conn.Exec(`
+		INSERT INTO book_enrichment (book_id, attempted_at) VALUES (?, ?)
+		ON CONFLICT(book_id) DO UPDATE SET attempted_at=excluded.attempted_at`,
+		bookID, when.UTC())
+	return err
+}
+
+// Proposal is an upstream suggestion for one metadata field of one book.
+type Proposal struct {
+	BookID     int        `json:"book_id"`
+	Field      string     `json:"field"`
+	Old        string     `json:"old"`
+	New        string     `json:"new"`
+	Source     string     `json:"source"`
+	Confidence string     `json:"confidence"`
+	ProposedAt time.Time  `json:"proposed_at"`
+	AppliedAt  *time.Time `json:"applied_at"`
+}
+
+// SaveProposals records suggestions for a book, replacing any previous
+// suggestion for the same field.
+func (db *DB) SaveProposals(props []Proposal, when time.Time) error {
+	if len(props) == 0 {
+		return nil
+	}
+	tx, err := db.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.Prepare(saveProposalSQL)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	for _, p := range props {
+		if _, err := stmt.Exec(p.BookID, p.Field, p.Old, p.New, p.Source, p.Confidence, when.UTC()); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// GetProposals returns stored suggestions for one book. When pendingOnly is
+// set, suggestions already written to the file are omitted.
+func (db *DB) GetProposals(bookID int, pendingOnly bool) ([]Proposal, error) {
+	q := `SELECT book_id, field, old_value, new_value, source, confidence,
+	             proposed_at, applied_at
+	      FROM enrich_proposals WHERE book_id = ?`
+	if pendingOnly {
+		q += " AND applied_at IS NULL"
+	}
+	q += " ORDER BY field"
+	return db.scanProposals(q, bookID)
+}
+
+// GetPendingProposals returns unapplied suggestions across the library,
+// optionally restricted to one field and one confidence level.
+func (db *DB) GetPendingProposals(field, confidence string, limit, offset int) ([]Proposal, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	q := `SELECT book_id, field, old_value, new_value, source, confidence,
+	             proposed_at, applied_at
+	      FROM enrich_proposals WHERE applied_at IS NULL`
+	args := []any{}
+	if strings.TrimSpace(field) != "" {
+		q += " AND field = ?"
+		args = append(args, strings.TrimSpace(field))
+	}
+	if strings.TrimSpace(confidence) != "" {
+		q += " AND confidence = ?"
+		args = append(args, strings.TrimSpace(confidence))
+	}
+	q += " ORDER BY book_id, field LIMIT ? OFFSET ?"
+	args = append(args, limit, offset)
+	return db.scanProposals(q, args...)
+}
+
+func (db *DB) scanProposals(q string, args ...any) ([]Proposal, error) {
+	rows, err := db.conn.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []Proposal{}
+	for rows.Next() {
+		var p Proposal
+		var proposed, applied sql.NullTime
+		if err := rows.Scan(&p.BookID, &p.Field, &p.Old, &p.New, &p.Source,
+			&p.Confidence, &proposed, &applied); err != nil {
+			return nil, err
+		}
+		if proposed.Valid {
+			p.ProposedAt = proposed.Time
+		}
+		if applied.Valid {
+			t := applied.Time
+			p.AppliedAt = &t
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// MarkProposalsApplied stamps the named fields of a book as written.
+func (db *DB) MarkProposalsApplied(bookID int, fields []string, when time.Time) error {
+	if len(fields) == 0 {
+		return nil
+	}
+	tx, err := db.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, f := range fields {
+		if _, err := tx.Exec(`UPDATE enrich_proposals SET applied_at = ? WHERE book_id = ? AND field = ?`,
+			when.UTC(), bookID, f); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// CountPendingProposals summarises outstanding suggestions by field.
+func (db *DB) CountPendingProposals() (map[string]int, int, error) {
+	rows, err := db.conn.Query(`SELECT field, COUNT(*) FROM enrich_proposals
+	                            WHERE applied_at IS NULL GROUP BY field`)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	byField := map[string]int{}
+	total := 0
+	for rows.Next() {
+		var f string
+		var n int
+		if err := rows.Scan(&f, &n); err != nil {
+			return nil, 0, err
+		}
+		byField[f] = n
+		total += n
+	}
+	return byField, total, rows.Err()
 }
 
 // SetEnrichmentReview records that a book needs human review, without

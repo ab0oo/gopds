@@ -29,6 +29,7 @@ import (
 	"unicode"
 
 	"github.com/ab0oo/gopds/internal/database"
+	"github.com/ab0oo/gopds/internal/normalize"
 	"github.com/ab0oo/gopds/internal/scanner"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -86,16 +87,43 @@ type rebuildStatus struct {
 }
 
 type metadataRequest struct {
-	Title       string   `json:"title"`
-	Author      string   `json:"author"`
-	Language    string   `json:"language"`
-	Identifier  string   `json:"identifier"`
+	Title  string `json:"title"`
+	Author string `json:"author"`
+	// Authors, when present, is the authoritative contributor list and wins
+	// over Author, so a co-authored book can be edited without flattening it.
+	Authors    []string `json:"authors"`
+	Language   string   `json:"language"`
+	Identifier string   `json:"identifier"`
+	// Identifiers, when present, is the authoritative list and wins over
+	// Identifier.
+	Identifiers []string `json:"identifiers"`
 	Publisher   string   `json:"publisher"`
 	Date        string   `json:"date"`
 	Description string   `json:"description"`
 	Subjects    []string `json:"subjects"`
 	Series      string   `json:"series"`
 	SeriesIndex string   `json:"series_index"`
+	// DryRun resolves and reports the write without touching the file.
+	DryRun bool `json:"dry_run"`
+}
+
+// metadataPatchRequest addresses individual fields. A nil pointer means "leave
+// this alone", which is what makes a partial edit safe: PUT is a full replace,
+// so a caller that omits a field blanks it.
+type metadataPatchRequest struct {
+	Title       *string   `json:"title"`
+	Author      *string   `json:"author"`
+	Authors     *[]string `json:"authors"`
+	Language    *string   `json:"language"`
+	Identifier  *string   `json:"identifier"`
+	Identifiers *[]string `json:"identifiers"`
+	Publisher   *string   `json:"publisher"`
+	Date        *string   `json:"date"`
+	Description *string   `json:"description"`
+	Subjects    *[]string `json:"subjects"`
+	Series      *string   `json:"series"`
+	SeriesIndex *string   `json:"series_index"`
+	DryRun      bool      `json:"dry_run"`
 }
 
 type metadataCandidate struct {
@@ -137,6 +165,9 @@ type updateCoverRequest struct {
 	Key         string `json:"key"`
 	WriteToEPUB bool   `json:"write_to_epub"`
 	ImageURL    string `json:"image_url,omitempty"`
+	// DryRun resolves the candidate and reports what would change without
+	// writing the cache, the EPUB or the sibling cover.jpg.
+	DryRun bool `json:"dry_run"`
 }
 
 type openLibrarySearchResponse struct {
@@ -272,6 +303,8 @@ func (s *Server) Router() http.Handler {
 	r.Get("/api/books", s.HandleBooksJSON)
 	r.Get("/api/books/{id}/metadata/live", s.requireAuth(s.HandleLiveMetadata))
 	r.Put("/api/books/{id}/metadata", s.requireAuth(s.HandleUpdateMetadata))
+	r.Patch("/api/books/{id}/metadata", s.requireAuth(s.HandlePatchMetadata))
+	r.Get("/api/books/{id}/proposals", s.requireAuth(s.HandleBookProposals))
 	r.Get("/api/books/{id}/covers/candidates", s.requireAuth(s.HandleCoverCandidates))
 	r.Get("/api/books/{id}/covers/online", s.requireAuth(s.HandleOnlineCoverCandidates))
 	r.Get("/api/books/{id}/covers/candidates/{key}", s.requireAuth(s.HandleCoverCandidateImage))
@@ -289,6 +322,9 @@ func (s *Server) Router() http.Handler {
 	r.Post("/api/admin/enrich/stop", s.requireAuth(s.HandleEnrichStop))
 	r.Get("/api/admin/enrich/status", s.requireAuth(s.HandleEnrichStatus))
 	r.Get("/api/admin/enrich/proposals", s.requireAuth(s.HandleEnrichProposals))
+	r.Get("/api/admin/proposals", s.requireAuth(s.HandlePendingProposals))
+	r.Post("/api/admin/enrich/apply", s.requireAuth(s.HandleEnrichApply))
+	r.Get("/api/admin/capabilities", s.requireAuth(s.HandleCapabilities))
 	r.Get("/api/admin/review", s.requireAuth(s.HandleReviewQueue))
 	r.Post("/api/admin/review/{id}/resolve", s.requireAuth(s.HandleReviewResolve))
 	r.Put("/api/admin/review/{id}/lock", s.requireAuth(s.HandleReviewLock))
@@ -1441,21 +1477,8 @@ func mergeSubjects(a []string, b []string) []string {
 }
 
 func (s *Server) HandleUpdateMetadata(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-
-	book, err := s.db.GetBookByID(id)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			http.Error(w, "Book not found", http.StatusNotFound)
-			return
-		}
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-
-	bookPath, err := s.resolveBookPath(book)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("Failed to update EPUB metadata: %v", err), http.StatusUnprocessableEntity)
+	book, bookPath, ok := s.bookAndPath(w, r)
+	if !ok {
 		return
 	}
 
@@ -1465,36 +1488,115 @@ func (s *Server) HandleUpdateMetadata(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	req.Title = strings.TrimSpace(req.Title)
-	req.Author = strings.TrimSpace(req.Author)
-	req.Language = strings.TrimSpace(req.Language)
-	req.Identifier = strings.TrimSpace(req.Identifier)
-	req.Publisher = strings.TrimSpace(req.Publisher)
-	req.Date = strings.TrimSpace(req.Date)
-	req.Description = strings.TrimSpace(req.Description)
-	req.Series = strings.TrimSpace(req.Series)
-	req.SeriesIndex = strings.TrimSpace(req.SeriesIndex)
+	live := liveMetadataOf(bookPath)
+	want := scanner.MetadataUpdate{
+		Title:       strings.TrimSpace(req.Title),
+		Creator:     strings.TrimSpace(req.Author),
+		Creators:    trimAll(req.Authors),
+		Language:    strings.TrimSpace(req.Language),
+		Identifier:  strings.TrimSpace(req.Identifier),
+		Identifiers: trimAll(req.Identifiers),
+		Publisher:   strings.TrimSpace(req.Publisher),
+		Date:        strings.TrimSpace(req.Date),
+		Description: strings.TrimSpace(req.Description),
+		Subjects:    trimAll(req.Subjects),
+		Series:      strings.TrimSpace(req.Series),
+		SeriesIndex: strings.TrimSpace(req.SeriesIndex),
+	}
+	s.writeMetadata(w, book, bookPath, live, want, req.DryRun)
+}
 
-	if req.Title == "" {
-		http.Error(w, "Title cannot be empty", http.StatusBadRequest)
+// HandlePatchMetadata edits only the fields present in the body, reading the
+// rest back from the file. PUT is a full replace, so a caller that forgets a
+// field erases it; PATCH makes that mistake unreachable.
+func (s *Server) HandlePatchMetadata(w http.ResponseWriter, r *http.Request) {
+	book, bookPath, ok := s.bookAndPath(w, r)
+	if !ok {
 		return
 	}
-	if req.Author == "" {
-		req.Author = "Unknown Author"
+
+	var req metadataPatchRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid JSON body", http.StatusBadRequest)
+		return
 	}
 
-	meta, err := scanner.UpdateEPUBMetadata(bookPath, scanner.MetadataUpdate{
-		Title:       req.Title,
-		Creator:     req.Author,
-		Language:    req.Language,
-		Identifier:  req.Identifier,
-		Publisher:   req.Publisher,
-		Date:        req.Date,
-		Description: req.Description,
-		Subjects:    req.Subjects,
-		Series:      req.Series,
-		SeriesIndex: req.SeriesIndex,
-	})
+	live := liveMetadataOf(bookPath)
+	want := scanner.MetadataUpdate{
+		Title:       live.Title,
+		Creator:     live.Author,
+		Language:    live.Language,
+		Identifier:  live.Identifier,
+		Publisher:   live.Publisher,
+		Date:        live.Date,
+		Description: live.Description,
+		Subjects:    live.Subjects,
+		Series:      live.Series,
+		SeriesIndex: live.SeriesIndex,
+	}
+	// Repeated fields round-trip as lists so an untouched co-authored book
+	// keeps every contributor.
+	if len(live.Authors) > 1 {
+		want.Creators = live.Authors
+	}
+	if len(live.Identifiers) > 1 {
+		want.Identifiers = live.Identifiers
+	}
+
+	if req.Title != nil {
+		want.Title = strings.TrimSpace(*req.Title)
+	}
+	if req.Author != nil {
+		want.Creator = strings.TrimSpace(*req.Author)
+		want.Creators = nil
+	}
+	if req.Authors != nil {
+		want.Creators = trimAll(*req.Authors)
+	}
+	if req.Language != nil {
+		want.Language = strings.TrimSpace(*req.Language)
+	}
+	if req.Identifier != nil {
+		want.Identifier = strings.TrimSpace(*req.Identifier)
+		want.Identifiers = nil
+	}
+	if req.Identifiers != nil {
+		want.Identifiers = trimAll(*req.Identifiers)
+	}
+	if req.Publisher != nil {
+		want.Publisher = strings.TrimSpace(*req.Publisher)
+	}
+	if req.Date != nil {
+		want.Date = strings.TrimSpace(*req.Date)
+	}
+	if req.Description != nil {
+		want.Description = strings.TrimSpace(*req.Description)
+	}
+	if req.Subjects != nil {
+		want.Subjects = trimAll(*req.Subjects)
+	}
+	if req.Series != nil {
+		want.Series = strings.TrimSpace(*req.Series)
+	}
+	if req.SeriesIndex != nil {
+		want.SeriesIndex = strings.TrimSpace(*req.SeriesIndex)
+	}
+
+	s.writeMetadata(w, book, bookPath, live, want, req.DryRun)
+}
+
+// writeMetadata is the single place a metadata write happens, so PUT, PATCH
+// and proposal-apply all report changes the same way.
+func (s *Server) writeMetadata(w http.ResponseWriter, book *database.Book, bookPath string,
+	live *scanner.EPUBMetadata, want scanner.MetadataUpdate, dryRun bool) {
+
+	intent, err := resolveMetadataIntent(book.ID, live, want, dryRun)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	meta, err := s.commitMetadata(book, bookPath, intent)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
 			http.Error(w, "Write permission denied for EPUB file", http.StatusForbidden)
@@ -1509,64 +1611,48 @@ func (s *Server) HandleUpdateMetadata(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	info, statErr := os.Stat(bookPath)
-	if statErr != nil {
-		http.Error(w, "Metadata saved but failed to read file mod time", http.StatusInternalServerError)
-		return
-	}
-
-	title := req.Title
-	author := req.Author
-	description := req.Description
-	if meta != nil {
-		if strings.TrimSpace(meta.Title) != "" {
-			title = strings.TrimSpace(meta.Title)
-		}
-		if strings.TrimSpace(meta.Author) != "" {
-			author = strings.TrimSpace(meta.Author)
-		}
-		description = strings.TrimSpace(meta.Description)
-	}
-
-	if err := s.db.UpdateBookMetadata(book.ID, title, author, description, info.ModTime()); err != nil {
-		http.Error(w, "Failed to update metadata cache", http.StatusInternalServerError)
-		return
-	}
-	// Series lives in its own columns; without this an edited series stays
-	// stale in the cache, since the refreshed mod time makes rescans skip it.
-	if meta != nil {
-		if err := s.db.UpdateBookSeries(book.ID, strings.TrimSpace(meta.Series), strings.TrimSpace(meta.SeriesIndex), info.ModTime()); err != nil {
-			http.Error(w, "Failed to update metadata cache", http.StatusInternalServerError)
-			return
-		}
-	}
-	// Category comes from the subjects just written, and goes stale the same
-	// way series did.
-	subjects := req.Subjects
-	if meta != nil {
-		subjects = meta.Subjects
-	}
-	libraryRoot := strings.TrimSpace(os.Getenv("BOOK_PATH"))
-	if libraryRoot == "" {
-		libraryRoot = "./books"
-	}
-	category, subcategory := scanner.BookCategories(libraryRoot, bookPath, subjects)
-	if err := s.db.UpdateBookCategory(book.ID, category, subcategory, info.ModTime()); err != nil {
-		http.Error(w, "Failed to update metadata cache", http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
 	if meta == nil {
-		meta = &scanner.EPUBMetadata{}
+		meta = live
 	}
+	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(struct {
-		BookID int `json:"book_id"`
-		*scanner.EPUBMetadata
-	}{
-		BookID:       book.ID,
-		EPUBMetadata: meta,
-	})
+		*writeReport
+		Metadata *scanner.EPUBMetadata `json:"metadata"`
+	}{writeReport: intent.report, Metadata: meta})
+}
+
+// bookAndPath resolves the {id} route param to a book and its file, writing
+// the error response itself when either lookup fails.
+func (s *Server) bookAndPath(w http.ResponseWriter, r *http.Request) (*database.Book, string, bool) {
+	id := chi.URLParam(r, "id")
+	book, err := s.db.GetBookByID(id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "Book not found", http.StatusNotFound)
+			return nil, "", false
+		}
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return nil, "", false
+	}
+	bookPath, err := s.resolveBookPath(book)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Failed to locate EPUB: %v", err), http.StatusUnprocessableEntity)
+		return nil, "", false
+	}
+	return book, bookPath, true
+}
+
+func trimAll(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, v := range in {
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func (s *Server) HandleCoverCandidates(w http.ResponseWriter, r *http.Request) {
@@ -1840,6 +1926,30 @@ func (s *Server) HandleUpdateCover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.DryRun {
+		oldW, oldH := normalize.CoverDimensions(fmt.Sprintf("./data/covers/%d.jpg", book.ID))
+		newW, newH := normalize.ImageDimensions(cacheJPG)
+		rep := newWriteReport(book.ID, true)
+		rep.note("cover_size", fmt.Sprintf("%dx%d", oldW, oldH), fmt.Sprintf("%dx%d", newW, newH))
+		targets := []string{"cache:data/covers"}
+		if req.WriteToEPUB {
+			targets = append(targets, "epub:cover", "file:cover.jpg")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(struct {
+			*writeReport
+			WouldWrite []string `json:"would_write"`
+		}{writeReport: rep, WouldWrite: targets})
+		return
+	}
+
+	coverReport := newWriteReport(book.ID, false)
+	if oldW, oldH := normalize.CoverDimensions(fmt.Sprintf("./data/covers/%d.jpg", book.ID)); true {
+		newW, newH := normalize.ImageDimensions(cacheJPG)
+		coverReport.note("cover_size", fmt.Sprintf("%dx%d", oldW, oldH), fmt.Sprintf("%dx%d", newW, newH))
+	}
+	beforeEPUB, _ := os.Stat(bookPath)
+
 	if err := os.MkdirAll("./data/covers", 0755); err != nil {
 		http.Error(w, fmt.Sprintf("Failed to prepare covers cache: %v", err), http.StatusInternalServerError)
 		return
@@ -1875,14 +1985,20 @@ func (s *Server) HandleUpdateCover(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if req.WriteToEPUB && beforeEPUB != nil {
+		if after, err := os.Stat(bookPath); err == nil {
+			coverReport.Bytes = &fieldChange{From: beforeEPUB.Size(), To: after.Size()}
+		}
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(struct {
+		*writeReport
 		OK          bool `json:"ok"`
-		BookID      int  `json:"book_id"`
 		WroteToEPUB bool `json:"wrote_to_epub"`
 	}{
+		writeReport: coverReport,
 		OK:          true,
-		BookID:      book.ID,
 		WroteToEPUB: req.WriteToEPUB,
 	})
 }
@@ -1918,7 +2034,16 @@ func (s *Server) HandleRebuildLibrary(w http.ResponseWriter, r *http.Request) {
 	s.startScanJob(w, "rebuild")
 }
 
+// HandleRescanLibrary rescans incrementally, or re-reads everything when
+// ?force=true. The forced path exists because a metadata write advances the
+// stored mod time, which makes a plain incremental rescan conclude the file is
+// unchanged and skip re-deriving its category and quality score. Unlike a
+// rebuild it leaves the cover cache in place.
 func (s *Server) HandleRescanLibrary(w http.ResponseWriter, r *http.Request) {
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("force")), "true") {
+		s.startScanJob(w, "rescan-force")
+		return
+	}
 	s.startScanJob(w, "rescan")
 }
 
@@ -1934,8 +2059,11 @@ func (s *Server) startScanJob(w http.ResponseWriter, operation string) {
 	}
 	startedAt := time.Now().UTC()
 	label := "Rebuild"
-	if operation == "rescan" {
+	switch operation {
+	case "rescan":
 		label = "Rescan"
+	case "rescan-force":
+		label = "Forced rescan"
 	}
 	s.rebuildState = rebuildStatus{
 		Running:   true,
@@ -2482,8 +2610,19 @@ func envIntDefault(name string, fallback int) int {
 
 func (s *Server) runScanJob(operation string) {
 	label := "Rebuild"
-	if operation == "rescan" {
+	switch operation {
+	case "rescan":
 		label = "Rescan"
+	case "rescan-force":
+		label = "Forced rescan"
+	}
+
+	if operation == "rescan-force" {
+		s.setRebuildProgress("resetting_db", "Marking every book for a re-read...")
+		if err := s.db.MarkAllForRescan(); err != nil {
+			s.finishRebuildWithError(fmt.Sprintf("Failed to reset database: %v", err), label)
+			return
+		}
 	}
 
 	if operation == "rebuild" {
@@ -2707,8 +2846,13 @@ func (s *Server) HandleQualityQueue(w http.ResponseWriter, r *http.Request) {
 	if limit > 500 {
 		limit = 500
 	}
-
-	books, err := s.db.GetBooksNeedingWork(limit)
+	offset := parseIntDefault(r.URL.Query().Get("offset"), 0)
+	if offset < 0 {
+		offset = 0
+	}
+	// A book that cannot be improved sits at the head of this queue forever;
+	// offset lets a sweep page past it instead of restarting on it.
+	books, err := s.db.GetBooksNeedingWork(limit, offset, time.Time{})
 	if err != nil {
 		log.Printf("quality queue error: %v", err)
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)

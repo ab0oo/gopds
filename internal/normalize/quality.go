@@ -3,6 +3,7 @@
 package normalize
 
 import (
+	"bytes"
 	"os"
 	"strings"
 )
@@ -150,6 +151,16 @@ func CoverDimensions(path string) (int, int) {
 	}
 	defer f.Close()
 	cfg, _, err := decodeConfig(f)
+	if err != nil {
+		return 0, 0
+	}
+	return cfg.Width, cfg.Height
+}
+
+// ImageDimensions reads the pixel size of an in-memory image, returning zeros
+// when the bytes are not a decodable image.
+func ImageDimensions(raw []byte) (int, int) {
+	cfg, _, err := decodeConfig(bytes.NewReader(raw))
 	if err != nil {
 		return 0, 0
 	}

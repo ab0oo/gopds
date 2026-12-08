@@ -84,6 +84,13 @@ func (s *Server) HandleEnrichStart(w http.ResponseWriter, r *http.Request) {
 	if limit > 2000 {
 		limit = 2000
 	}
+	offset := parseIntDefault(r.URL.Query().Get("offset"), 0)
+	if offset < 0 {
+		offset = 0
+	}
+	// retry_after_hours=0 disables skipping, for a deliberate re-sweep.
+	retryHours := parseIntDefault(r.URL.Query().Get("retry_after_hours"), 24*7)
+	retryAfter := time.Duration(retryHours) * time.Hour
 
 	e := s.enrichState()
 	e.mu.Lock()
@@ -108,7 +115,7 @@ func (s *Server) HandleEnrichStart(w http.ResponseWriter, r *http.Request) {
 	cancel := e.cancel
 	e.mu.Unlock()
 
-	go s.runEnrichment(limit, apply, cancel)
+	go s.runEnrichment(limit, offset, retryAfter, apply, cancel)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
@@ -162,10 +169,17 @@ func (s *Server) HandleEnrichStop(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(status)
 }
 
-func (s *Server) runEnrichment(limit int, apply bool, cancel chan struct{}) {
+func (s *Server) runEnrichment(limit, offset int, retryAfter time.Duration, apply bool, cancel chan struct{}) {
 	e := s.enrichState()
 
-	books, err := s.db.GetBooksNeedingWork(limit)
+	// Skipping books already looked up stops a sweep from re-querying the
+	// same worst-scoring rows -- and burning upstream quota on known
+	// failures -- every time it runs.
+	var cutoff time.Time
+	if retryAfter > 0 {
+		cutoff = time.Now().UTC().Add(-retryAfter)
+	}
+	books, err := s.db.GetBooksNeedingWork(limit, offset, cutoff)
 	if err != nil {
 		e.finish(fmt.Sprintf("Failed to build work queue: %v", err))
 		return
@@ -215,6 +229,14 @@ func (s *Server) runEnrichment(limit int, apply bool, cancel chan struct{}) {
 func (s *Server) enrichOneBook(client *http.Client, book database.Book, apply bool) {
 	e := s.enrichState()
 
+	// Stamped whatever the outcome, so an unimprovable book drops out of
+	// later sweeps instead of being retried forever.
+	defer func() {
+		if err := s.db.MarkEnrichmentAttempted(book.ID, time.Now().UTC()); err != nil {
+			log.Printf("enrich: marking book %d attempted: %v", book.ID, err)
+		}
+	}()
+
 	bookPath, err := s.resolveBookPath(&book)
 	if err != nil {
 		e.bump(func(st *enrichStatus) { st.Errors++ })
@@ -251,6 +273,19 @@ func (s *Server) enrichOneBook(client *http.Client, book database.Book, apply bo
 	e.mu.Lock()
 	e.proposals = append(e.proposals, proposals...)
 	e.mu.Unlock()
+
+	// Persist them: a proposal that only lives in memory dies with the run
+	// that made it, forcing a caller to re-fetch data the server already has.
+	stored := make([]database.Proposal, 0, len(proposals))
+	for _, p := range proposals {
+		stored = append(stored, database.Proposal{
+			BookID: p.BookID, Field: p.Field, Old: p.Old, New: p.New,
+			Source: p.Source, Confidence: p.Confidence,
+		})
+	}
+	if err := s.db.SaveProposals(stored, time.Now().UTC()); err != nil {
+		log.Printf("enrich: saving proposals for book %d: %v", book.ID, err)
+	}
 
 	if bestConf != normalize.ConfidenceExact {
 		// Medium/low confidence is never auto-applied; it goes to the queue.
