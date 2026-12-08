@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -412,5 +413,192 @@ func writeMinimalEPUB(t *testing.T, path, metadataInner string) {
 	}
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The production bug these cover: a write that only changed subjects still
+// round-tripped the identifier list back through setPrimaryTagList, which
+// re-emitted every non-primary element bare. 268 books in a real library ended
+// up with <package unique-identifier> pointing at an id that no longer existed.
+//
+// The pre-existing test asserted only that the secondary element's VALUE still
+// appeared somewhere in the output, which a bare element satisfies. These
+// assert the whole element.
+
+func TestSetPrimaryTagListKeepsAttributesOnEveryElement(t *testing.T) {
+	const opf = `<package unique-identifier="uuid_id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+<dc:identifier opf:scheme="ISBN">9781950165766</dc:identifier>
+<dc:identifier opf:scheme="MOBI-ASIN">B07YK8GNDT</dc:identifier>
+<dc:identifier id="uuid_id" opf:scheme="uuid">88b2c5f6-7dc5-4bc5-830a-15877c250ccc</dc:identifier>
+</metadata><manifest/></package>`
+
+	// Exactly what the apply path does: hand the parsed values straight back.
+	out, _ := setPrimaryTagList([]byte(opf), "identifier",
+		[]string{"9781950165766", "B07YK8GNDT", "88b2c5f6-7dc5-4bc5-830a-15877c250ccc"}, false)
+	got := string(out)
+
+	for _, want := range []string{
+		`<dc:identifier opf:scheme="ISBN">9781950165766</dc:identifier>`,
+		`<dc:identifier opf:scheme="MOBI-ASIN">B07YK8GNDT</dc:identifier>`,
+		`<dc:identifier id="uuid_id" opf:scheme="uuid">88b2c5f6-7dc5-4bc5-830a-15877c250ccc</dc:identifier>`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("element lost its attributes.\nwant: %s\ngot:\n%s", want, got)
+		}
+	}
+}
+
+// <package unique-identifier="X"> is only valid while some dc:identifier
+// carries id="X". Nothing asserted that before.
+func TestRewriteOPFMetadataKeepsUniqueIdentifierResolvable(t *testing.T) {
+	const opf = `<package unique-identifier="uuid_id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+<dc:title>Wherever You Are</dc:title>
+<dc:creator>Krista Ritchie</dc:creator>
+<dc:identifier opf:scheme="ISBN">9781950165766</dc:identifier>
+<dc:identifier id="uuid_id" opf:scheme="uuid">88b2c5f6-7dc5-4bc5-830a-15877c250ccc</dc:identifier>
+<dc:identifier opf:scheme="calibre">88b2c5f6-7dc5-4bc5-830a-15877c250ccc</dc:identifier>
+</metadata><manifest/></package>`
+
+	parsed := extractAllTagValues([]byte(opf), "identifier")
+	out, err := rewriteOPFMetadata([]byte(opf), MetadataUpdate{
+		Title:       "Wherever You Are",
+		Creator:     "Krista Ritchie",
+		Identifiers: parsed,
+		Subjects:    []string{"Romance", "Fiction"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(out)
+
+	uid := regexp.MustCompile(`unique-identifier="([^"]+)"`).FindStringSubmatch(got)
+	if uid == nil {
+		t.Fatalf("package lost its unique-identifier:\n%s", got)
+	}
+	if !regexp.MustCompile(`<dc:identifier[^>]*\bid="` + regexp.QuoteMeta(uid[1]) + `"`).MatchString(got) {
+		t.Errorf("unique-identifier %q resolves to nothing -- invalid OPF:\n%s", uid[1], got)
+	}
+	// The uuid/calibre pair shares a value; reading collapses it, so a rewrite
+	// driven by the parsed list must not delete the second element.
+	if n := strings.Count(got, "<dc:identifier"); n != 3 {
+		t.Errorf("identifier count %d, want 3 (parse-time dedup must not delete an element):\n%s", n, got)
+	}
+	if !strings.Contains(got, `opf:scheme="calibre"`) {
+		t.Errorf("calibre scheme lost:\n%s", got)
+	}
+}
+
+func TestSetPrimaryTagListUnchangedListIsANoOp(t *testing.T) {
+	const opf = `<metadata><dc:creator opf:role="aut" opf:file-as="Niven, Larry">Larry Niven</dc:creator>
+<dc:creator opf:role="aut" opf:file-as="Barnes, Steven">Steven Barnes</dc:creator></metadata>`
+	out, changed := setPrimaryTagList([]byte(opf), "creator",
+		[]string{"Larry Niven", "Steven Barnes"}, false)
+	if changed {
+		t.Error("writing the same list back reported a change")
+	}
+	if string(out) != opf {
+		t.Errorf("buffer was rewritten for no reason:\ngot:  %s\nwant: %s", out, opf)
+	}
+}
+
+// setSingleTag used to delete the element and append a bare one at the end of
+// the metadata block. That lost the id EPUB3 <meta refines="#id"> points at and
+// reordered the element, and it did so even when the value was unchanged --
+// 142 books in a real library ended up with dangling refines because every
+// apply rewrote dc:title it had no reason to touch.
+func TestSetSingleTagKeepsAttributesAndPosition(t *testing.T) {
+	const opf = `<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:title id="maintitle">Dinosaur Planet Survivors</dc:title>
+<meta refines="#maintitle" property="title-type">main</meta>
+<dc:creator>Anne McCaffrey</dc:creator>
+</metadata>`
+
+	// Same value back again: must be a no-op.
+	out, changed := setSingleTag([]byte(opf), "title", "Dinosaur Planet Survivors", false)
+	if changed {
+		t.Error("rewriting an unchanged title reported a change")
+	}
+	if string(out) != opf {
+		t.Errorf("unchanged title rewrote the buffer:\ngot:  %s\nwant: %s", out, opf)
+	}
+
+	// A genuine change keeps the id and the element's position.
+	out2, changed2 := setSingleTag([]byte(opf), "title", "Dinosaur Planet", false)
+	if !changed2 {
+		t.Error("a real change reported no change")
+	}
+	got := string(out2)
+	if !strings.Contains(got, `<dc:title id="maintitle">Dinosaur Planet</dc:title>`) {
+		t.Errorf("title lost its id attribute:\n%s", got)
+	}
+	refs := regexp.MustCompile(`refines="#([^"]+)"`).FindAllStringSubmatch(got, -1)
+	for _, r := range refs {
+		if !regexp.MustCompile(`\bid="` + regexp.QuoteMeta(r[1]) + `"`).MatchString(got) {
+			t.Errorf("refines=%q dangles after the rewrite:\n%s", r[1], got)
+		}
+	}
+	if strings.Index(got, "<dc:title") > strings.Index(got, "<dc:creator") {
+		t.Errorf("title was moved after creator:\n%s", got)
+	}
+}
+
+// A setter that returns its input unchanged must not let a later setter's
+// append reach through into the enclosing OPF buffer. When it did, the first
+// no-op setter left metadataInner aliasing the parent, and appending subjects
+// overwrote </metadata>, truncating the file.
+func TestRewriteOPFMetadataDoesNotTruncateWhenATagIsUnchanged(t *testing.T) {
+	const opf = `<package version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">` +
+		`<dc:title>Dream Park</dc:title>` +
+		`<dc:creator opf:role="aut">Larry Niven</dc:creator><dc:creator>Steven Barnes</dc:creator>` +
+		`<dc:identifier id="ISBN">0441166601</dc:identifier><dc:identifier>uuid-xyz</dc:identifier>` +
+		`</metadata></package>`
+
+	out, err := rewriteOPFMetadata([]byte(opf), MetadataUpdate{
+		Title:       "Dream Park", // unchanged: the no-op path
+		Creators:    []string{"Larry Niven", "Steven Barnes"},
+		Identifiers: []string{"0441166601", "uuid-xyz"},
+		Subjects:    []string{"Science Fiction"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(out)
+	if !strings.Contains(got, "</metadata>") {
+		t.Fatalf("OPF was truncated -- </metadata> lost:\n%s", got)
+	}
+	if !strings.Contains(got, "</package>") {
+		t.Fatalf("OPF was truncated -- </package> lost:\n%s", got)
+	}
+	if n := strings.Count(got, "<dc:subject"); n != 1 {
+		t.Errorf("subject written %d times, want 1:\n%s", n, got)
+	}
+	if !strings.Contains(got, `<dc:title>Dream Park</dc:title>`) {
+		t.Errorf("unchanged title was disturbed:\n%s", got)
+	}
+}
+
+// EPUB3 carries a subtitle as a second dc:title that <meta refines> points at.
+// Treating dc:title as strictly single-valued deleted it and dangled the
+// reference -- 8 books in a real library lost their subtitle that way.
+func TestSetSingleTagKeepsEPUB3Subtitle(t *testing.T) {
+	const opf = `<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:title id="maintitle">The Golden Enclaves</dc:title>
+<dc:title id="subtitle">Scholomance Book Three</dc:title>
+<meta refines="#maintitle" property="title-type">main</meta>
+<meta refines="#subtitle" property="title-type">subtitle</meta>
+</metadata>`
+
+	out, _ := setSingleTag([]byte(opf), "title", "The Golden Enclaves Revised", false)
+	got := string(out)
+	if n := strings.Count(got, "<dc:title"); n != 2 {
+		t.Errorf("title count %d, want 2 (subtitle must survive):\n%s", n, got)
+	}
+	if !strings.Contains(got, `<dc:title id="subtitle">Scholomance Book Three</dc:title>`) {
+		t.Errorf("subtitle was destroyed:\n%s", got)
+	}
+	for _, r := range regexp.MustCompile(`refines="#([^"]+)"`).FindAllStringSubmatch(got, -1) {
+		if !regexp.MustCompile(`\bid="` + regexp.QuoteMeta(r[1]) + `"`).MatchString(got) {
+			t.Errorf("refines=%q dangles:\n%s", r[1], got)
+		}
 	}
 }

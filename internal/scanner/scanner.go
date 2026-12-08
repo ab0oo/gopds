@@ -406,7 +406,14 @@ func rewriteOPFMetadata(opfContent []byte, update MetadataUpdate) ([]byte, error
 	}
 
 	changed := false
-	newInner := metadataInner
+	// metadataInner points into the caller's OPF buffer. The setters below may
+	// append to it, and appending to a slice that aliases the middle of a
+	// larger buffer writes straight through into the bytes that follow --
+	// </metadata> among them, which silently truncates the OPF. Give them a
+	// buffer of their own. The old setters only escaped this by always
+	// reallocating; one that legitimately returns its input unchanged must not
+	// depend on that.
+	newInner := append([]byte(nil), metadataInner...)
 
 	newInner, changed = setSingleTag(newInner, "title", update.Title, changed)
 	if len(update.Creators) > 0 {
@@ -576,32 +583,50 @@ func setSingleTag(metadata []byte, tag string, value string, changed bool) ([]by
 		prefix string
 	}{
 		{
-			re:     regexp.MustCompile(fmt.Sprintf(`(?is)<dc:%s\b[^>]*>.*?</dc:%s>`, regexp.QuoteMeta(tag), regexp.QuoteMeta(tag))),
+			re:     regexp.MustCompile(fmt.Sprintf(`(?is)(<dc:%s\b[^>]*>)(.*?)(</dc:%s>)`, regexp.QuoteMeta(tag), regexp.QuoteMeta(tag))),
 			prefix: "dc:" + tag,
 		},
 		{
-			re:     regexp.MustCompile(fmt.Sprintf(`(?is)<%s\b[^>]*>.*?</%s>`, regexp.QuoteMeta(tag), regexp.QuoteMeta(tag))),
+			re:     regexp.MustCompile(fmt.Sprintf(`(?is)(<%s\b[^>]*>)(.*?)(</%s>)`, regexp.QuoteMeta(tag), regexp.QuoteMeta(tag))),
 			prefix: tag,
 		},
 	}
 
-	foundPrefix := ""
 	for _, p := range patterns {
-		if p.re.Match(metadata) {
-			metadata = p.re.ReplaceAll(metadata, []byte(""))
-			if foundPrefix == "" {
-				foundPrefix = p.prefix
-			}
-			changed = true
+		locs := p.re.FindAllSubmatchIndex(metadata, -1)
+		if len(locs) == 0 {
+			continue
 		}
-	}
 
-	if foundPrefix != "" {
-		if value != "" {
-			escaped, _ := xmlEscape(value)
-			metadata = append(metadata, []byte("\n<"+foundPrefix+">"+escaped+"</"+foundPrefix+">")...)
+		// An empty value means "remove this field".
+		if value == "" {
+			out := append([]byte(nil), metadata...)
+			for i := len(locs) - 1; i >= 0; i-- {
+				out = append(out[:locs[i][0]], out[locs[i][1]:]...)
+			}
+			return out, true
 		}
-		return metadata, true
+
+		// Already correct, and no duplicate to clear away: touch nothing.
+		// Rewriting would cost the element its attributes and its position.
+		// dc:title in particular carries the id that EPUB3 <meta refines="#id">
+		// points at, and moving it to the end of the block dangles that
+		// reference.
+		if cleanXMLValue(string(metadata[locs[0][4]:locs[0][5]])) == value {
+			return metadata, changed
+		}
+
+		// Rewrite only the FIRST element's text, keeping its open tag, and
+		// leave any later ones alone. EPUB3 expresses a subtitle as a second
+		// dc:title that <meta refines="#id"> points at, so deleting the extras
+		// destroys the subtitle and dangles the reference.
+		esc, _ := xmlEscape(value)
+		out := append([]byte(nil), metadata...)
+		l := locs[0]
+		tail := append([]byte(nil), out[l[5]:]...)
+		out = append(out[:l[4]], esc...)
+		out = append(out, tail...)
+		return out, true
 	}
 
 	if value != "" {
@@ -662,10 +687,18 @@ func setPrimaryTag(metadata []byte, tag string, value string, changed bool) ([]b
 }
 
 // setPrimaryTagList writes an explicit, ordered list of values for a
-// repeatable element. The first existing element keeps its attributes and
-// takes values[0]; any further existing elements are replaced by the rest of
-// the list. This is the path a caller takes when it genuinely knows the whole
-// contributor or identifier set, as opposed to editing just the primary.
+// repeatable element.
+//
+// Every surviving element keeps its OWN open tag. That matters more than it
+// looks: attributes like opf:scheme, opf:file-as and id live on the open tag,
+// and the parsed []string the caller hands back carries none of them. Rewriting
+// an element from its value alone silently downgrades
+// `<dc:identifier opf:scheme="ISBN">...` to a bare `<dc:identifier>...`, and
+// drops the id that <package unique-identifier> points at -- which makes the
+// OPF structurally invalid.
+//
+// A caller that round-trips the parsed list back in unchanged therefore gets a
+// no-op, not a rewrite.
 func setPrimaryTagList(metadata []byte, tag string, values []string, changed bool) ([]byte, bool) {
 	cleaned := make([]string, 0, len(values))
 	seen := map[string]struct{}{}
@@ -697,24 +730,45 @@ func setPrimaryTagList(metadata []byte, tag string, values []string, changed boo
 		if len(locs) == 0 {
 			continue
 		}
-		// Rewrite the primary in place, drop the remaining existing elements,
-		// then append whatever is left of the list.
-		first := locs[0]
-		escaped, _ := xmlEscape(cleaned[0])
-		out := make([]byte, 0, len(metadata)+len(escaped))
-		out = append(out, metadata[:first[4]]...)
-		out = append(out, escaped...)
-		out = append(out, metadata[first[5]:]...)
 
-		if len(locs) > 1 {
-			// Recompute on the rewritten buffer: the primary's new text may
-			// have shifted every later offset.
-			again := p.re.FindAllSubmatchIndex(out, -1)
-			for i := len(again) - 1; i >= 1; i-- {
-				out = append(out[:again[i][0]], out[again[i][1]:]...)
+		// The file may hold more elements than the parsed list does: reading
+		// collapses equal values, so two elements sharing a value (the usual
+		// uuid/calibre pair) come back as one. Compare as sets, and if the file
+		// already says exactly this, leave every element untouched.
+		existingSet := map[string]struct{}{}
+		for _, l := range locs {
+			existingSet[cleanXMLValue(string(metadata[l[4]:l[5]]))] = struct{}{}
+		}
+		if len(existingSet) == len(seen) {
+			same := true
+			for v := range seen {
+				if _, ok := existingSet[v]; !ok {
+					same = false
+					break
+				}
+			}
+			if same {
+				return metadata, changed
 			}
 		}
-		for _, v := range cleaned[1:] {
+
+		// Rewrite from the end so earlier offsets stay valid, reusing each
+		// element's existing open tag.
+		out := append([]byte(nil), metadata...)
+		for i := len(locs) - 1; i >= 0; i-- {
+			l := locs[i]
+			if i < len(cleaned) {
+				esc, _ := xmlEscape(cleaned[i])
+				tail := append([]byte(nil), out[l[5]:]...)
+				out = append(out[:l[4]], esc...)
+				out = append(out, tail...)
+				continue
+			}
+			out = append(out[:l[0]], out[l[1]:]...)
+		}
+		// Values with no element to land in get a fresh one; there is no
+		// existing open tag to inherit, so a bare element is correct here.
+		for _, v := range cleaned[min(len(locs), len(cleaned)):] {
 			esc, _ := xmlEscape(v)
 			out = append(out, []byte("\n<"+p.prefix+">"+esc+"</"+p.prefix+">")...)
 		}
@@ -727,7 +781,6 @@ func setPrimaryTagList(metadata []byte, tag string, values []string, changed boo
 	}
 	return metadata, true
 }
-
 func setMultiTag(metadata []byte, tag string, values []string, changed bool) ([]byte, bool) {
 	prefix := "dc:" + tag
 	dcRe := regexp.MustCompile(fmt.Sprintf(`(?is)<dc:%s\b[^>]*>.*?</dc:%s>`, regexp.QuoteMeta(tag), regexp.QuoteMeta(tag)))
