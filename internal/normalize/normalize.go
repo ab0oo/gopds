@@ -370,6 +370,9 @@ var (
 	// "(Book 3)", "(#2)" with no series name attached
 	seriesBareNumRe = regexp.MustCompile(`(?i)\s*[\(\[]\s*(?:#|book\s*|vol\.?\s*)\s*(\d+(?:\.\d+)?)\s*[\)\]]\s*$`)
 	hashLikeRe      = regexp.MustCompile(`^[0-9a-f]{16,}$`)
+	// Release furniture that filenames carry and titles should not: a scan
+	// version, a format, or a provenance tag.
+	formatMarkerRe = regexp.MustCompile(`(?i)\s*[\(\[]\s*(?:v\s*\d+(?:\.\d+)?|version\s*\d+(?:\.\d+)?|retail|epub|mobi|azw3?|pdf|lit|rtf|unabridged|proofed|scan(?:ned)?|ocr)\s*[\)\]]`)
 	// "Xanth 03 - Castle Roogna", "Chronicles of Amber #01 - Nine Princes in
 	// Amber", "[Acorna 08] - First Warning". Only a dash separates: after a
 	// colon the number is too often part of the real title ("Liberty 1784: The
@@ -426,6 +429,13 @@ func Title(raw, existingSeries, existingIndex string) TitleResult {
 		if res.SeriesIndex == "" {
 			res.SeriesIndex = idx
 		}
+	}
+
+	// "(v5.0)", "(epub)", "(retail)" are release furniture, not part of the
+	// work's name. Stripped after series parsing so a trailing "(Book 3)" is
+	// still available to it.
+	if stripped := collapseSpace(formatMarkerRe.ReplaceAllString(res.Title, " ")); stripped != "" {
+		res.Title = stripped
 	}
 
 	res.Title = fixAllCaps(res.Title)

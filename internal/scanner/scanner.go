@@ -870,9 +870,17 @@ func (s *Scanner) Start(root string) error {
 		if err != nil || meta == nil || meta.Title == "" {
 			stats.NoMeta++
 			log.Printf("⚠  Metadata missing for %s, using filename.", d.Name())
+			// The library is laid out <Author>/<Title>/book.epub, so the
+			// folder names the author more reliably than parsing the filename
+			// does -- and far more usefully than "Unknown Author", which also
+			// left the author's name stranded in the title.
+			creator := authorFromLibraryPath(realPath, path)
+			if creator == "" {
+				creator = "Unknown Author"
+			}
 			meta = &OPF{
 				Title:   strings.TrimSuffix(d.Name(), filepath.Ext(d.Name())),
-				Creator: "Unknown Author",
+				Creator: creator,
 			}
 		}
 
@@ -880,16 +888,18 @@ func (s *Scanner) Start(root string) error {
 		// no network, no guessing. Anything ambiguous is flagged for review
 		// rather than rewritten.
 		authorRes := normalize.Author(meta.Creator)
+		// The author's own name inside its title is a filename convention that
+		// leaked into metadata. It comes off before series parsing, because a
+		// leading author blocks the series prefix from matching at all:
+		// "Jonathan Kellerman - [Alex Delaware 01] - When the Bough Breaks"
+		// yields no series until the author is out of the way.
+		rawTitle := normalize.StripAuthorFromTitle(meta.Title, authorRes.Value)
 		// Calibre and friends record the series in <meta name="calibre:series">.
 		// Prefer that over anything parsed out of the title.
-		titleRes := normalize.Title(meta.Title,
+		titleRes := normalize.Title(rawTitle,
 			metaContentByName(meta, "calibre:series"),
 			metaContentByName(meta, "calibre:series_index"))
-		// The author's own name appended to its title ("First by Ali
-		// Hazelwood") is a filename convention that leaked into metadata; it
-		// can only be removed once the author is known.
-		if stripped := normalize.StripAuthorFromTitle(titleRes.Title, authorRes.Value); stripped != titleRes.Title {
-			titleRes.Title = stripped
+		if rawTitle != meta.Title {
 			titleRes.Changed = true
 		}
 		if authorRes.Changed || titleRes.Changed {
@@ -1956,4 +1966,22 @@ func RescoreBook(book database.Book, epubPath string) normalize.QualityResult {
 	}
 
 	return ScoreBook(book, book.ID, identifier, series, seriesIndex, authorFlag, titleFlag)
+}
+
+// authorFromLibraryPath returns the author implied by the library layout,
+// which is <Author>/<Title>/book.epub. It is the library's own organizing
+// decision, so it beats parsing a filename.
+//
+// An empty string means the file does not sit under an author directory -- it
+// is loose in the library root, or the path could not be made relative.
+func authorFromLibraryPath(root, bookPath string) string {
+	rel, err := filepath.Rel(root, bookPath)
+	if err != nil {
+		return ""
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if len(parts) < 2 {
+		return "" // directly in the root: no author folder to read
+	}
+	return strings.TrimSpace(parts[0])
 }

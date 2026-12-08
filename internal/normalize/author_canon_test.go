@@ -128,3 +128,50 @@ func TestStripAuthorFromTitleIsIdempotent(t *testing.T) {
 		}
 	}
 }
+
+// A filename carries author, series, index, title and release furniture all in
+// one string. Everything but the title belongs somewhere else.
+func TestTitleExtractsSeriesAndDropsReleaseFurniture(t *testing.T) {
+	cases := []struct {
+		raw, author                    string
+		wantTitle, wantSeries, wantIdx string
+	}{
+		// The case this was written for.
+		{"Isaac Asimov - R Daneel Olivaw 03 - The Robots of Dawn (v5.0)", "Isaac Asimov",
+			"The Robots of Dawn", "R Daneel Olivaw", "3"},
+		// Bracketed series, which only parses once the author is out of the way.
+		{"Jonathan Kellerman - [Alex Delaware 01] - When the Bough Breaks (v5.0) (epub)",
+			"Jonathan Kellerman", "When the Bough Breaks", "Alex Delaware", "1"},
+		// Release furniture alone.
+		{"Catalyst (epub)", "James Luceno", "Catalyst", "", ""},
+		{"Flatlander (v5)", "Larry Niven", "Flatlander", "", ""},
+		{"Dragons at Crumbling Castle and Other Stories (mobi)", "Terry Pratchett",
+			"Dragons at Crumbling Castle and Other Stories", "", ""},
+		{"Thinner (retail)", "Stephen King", "Thinner", "", ""},
+		// Author prefix only.
+		{"Bernard Cornwell - Sharpe's Eagle", "Bernard Cornwell", "Sharpe's Eagle", "", ""},
+		// A title that merely contains a parenthetical must keep it.
+		{"When the Bough Breaks (Shrunken Heads)", "Jonathan Kellerman",
+			"When the Bough Breaks (Shrunken Heads)", "", ""},
+		// A trailing series marker is still read as series, not furniture.
+		{"Winds of Fate (Valdemar - Mage Winds #1)", "Mercedes Lackey",
+			"Winds of Fate", "Valdemar - Mage Winds", "1"},
+	}
+	for _, c := range cases {
+		stripped := StripAuthorFromTitle(c.raw, c.author)
+		got := Title(stripped, "", "")
+		if got.Title != c.wantTitle || got.Series != c.wantSeries || got.SeriesIndex != c.wantIdx {
+			t.Errorf("%q (author %q)\n  got  title=%q series=%q idx=%q\n  want title=%q series=%q idx=%q",
+				c.raw, c.author, got.Title, got.Series, got.SeriesIndex,
+				c.wantTitle, c.wantSeries, c.wantIdx)
+		}
+	}
+}
+
+// Release furniture must never consume the whole title.
+func TestTitleKeepsTitleThatIsOnlyFurniture(t *testing.T) {
+	got := Title("(epub)", "", "")
+	if got.Title == "" {
+		t.Error("stripping furniture emptied the title")
+	}
+}
