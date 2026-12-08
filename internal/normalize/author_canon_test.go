@@ -175,3 +175,27 @@ func TestTitleKeepsTitleThatIsOnlyFurniture(t *testing.T) {
 		t.Error("stripping furniture emptied the title")
 	}
 }
+
+// TestAuthorExamplesDocumentedInREADME pins the exact author examples the
+// README promises, so the docs cannot drift away from the behaviour. The Mac
+// cases are the point: "MacArthur" must never become "McArthur".
+func TestAuthorExamplesDocumentedInREADME(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"JRR Tolkien", "J. R. R. Tolkien"},
+		{"J.R.R. Tolkien", "J. R. R. Tolkien"},
+		{"J R R Tolkien", "J. R. R. Tolkien"},
+		{"J. R. R. Tolkien", "J. R. R. Tolkien"},
+		{"mcdonald", "McDonald"},
+		{"HENRY VIII", "Henry VIII"},
+	} {
+		if got := Author(c.in).Value; got != c.want {
+			t.Errorf("Author(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+	// Mac must NOT be touched.
+	for _, n := range []string{"MacArthur", "Douglas MacArthur"} {
+		if got := Author(n).Value; got != n {
+			t.Errorf("Author(%q) = %q, want it unchanged", n, got)
+		}
+	}
+}

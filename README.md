@@ -78,6 +78,7 @@ All configuration is via environment variables.
 | `ONLINE_COVER_MIN_WIDTH` | `300` | Online cover candidates narrower than this are discarded. Wikipedia covers use a floor of 200, since fair-use images there are small. |
 | `ONLINE_COVER_MIN_HEIGHT` | `420` | Online cover candidates shorter than this are discarded. Wikipedia covers use a floor of 300. |
 | `ENRICH_RATE_MS` | `1000` | Milliseconds between upstream lookups during background enrichment. |
+| `ENRICH_HTTP_TIMEOUT_MS` | `15000` | How long a single upstream lookup may take before it is abandoned as inconclusive. A timeout is never recorded as "no match". |
 | `GOOGLE_BOOKS_API_KEY` | *(none)* | Optional Google Books API key. Without one, lookups share Google's small anonymous quota. |
 | `SMTP_SERVER` | *(none)* | SMTP server for Email Book. Email Book appears only when `SMTP_SERVER`, `SMTP_PORT`, `SMTP_USER` and `SMTP_PASS` are all set. |
 | `SMTP_PORT` | *(none)* | SMTP port. `465` uses implicit TLS; other ports use STARTTLS when offered. |
@@ -234,12 +235,45 @@ so upgrading in place needs no manual step.
 
 Two cleanup layers build on that score:
 
-**Deterministic normalization** runs on every scan with no network access. It
-canonicalizes `Last, First` author names to `First Last`, repairs ALL-CAPS
-names, and lifts series annotations out of titles into proper series fields,
-both trailing (`Castle Roogna (Xanth #3)`) and leading (`Xanth 03 - Castle
-Roogna`). When an EPUB lists several creators, the first author is used, not
-illustrators or translators. Anything it cannot decide with certainty -- multi-author
+**Deterministic normalization** runs on every scan with no network access. Its
+job is to make one person one shelf, and to keep everything that is not a title
+out of the title field.
+
+*Author names.* `Last, First` becomes `First Last`, and ALL-CAPS and
+all-lowercase names are repaired. Initials are reduced to one form, so `JRR
+Tolkien`, `J.R.R. Tolkien`, `J R R Tolkien` and `J. R. R. Tolkien` resolve to a
+single author shelf instead of four. `Mc` names are capitalized (`mcdonald` to
+`McDonald`) while `Mac` names are deliberately left alone, because `MacArthur`
+is not `McArthur`. Name particles (`van`, `von`, `de`, `della`, `ibn`) keep their
+lowercase form, and roman numerals survive the caps repair, so `Henry VIII` does
+not become `Henry Viii`. The transform is idempotent -- rescanning a library
+does not drift its names further.
+
+*Titles.* Series annotations are lifted into proper series fields, both trailing
+(`Castle Roogna (Xanth #3)`) and leading (`Xanth 03 - Castle Roogna`). The
+author's own name is removed when it was folded into the title, in both
+`<Title> by <Author>` and `<Author> - <Title>` forms -- but only when the
+candidate phrase really is that author (two words or more, and 75% token
+overlap), so a title that legitimately contains a person's name survives intact.
+Release furniture (`(v5.0)`, `(retail)`, `(epub)`) is stripped *after* series
+parsing, never before, or the series index leaves with the version marker. A
+title that turns out to be nothing but furniture is left as it was rather than
+emptied.
+
+Together these handle a title field carrying four separate facts:
+
+```
+Isaac Asimov - R Daneel Olivaw 03 - The Robots of Dawn (v5.0).epub
+```
+
+which yields author `Isaac Asimov`, series `R Daneel Olivaw` #3, and title `The
+Robots of Dawn`.
+
+When a file's own metadata names no author at all, one is derived from an
+`<Author>/<Title>/book.epub` library layout instead of being left blank.
+
+When an EPUB lists several creators, the first author is used, not illustrators
+or translators. Anything normalization cannot decide with certainty -- multi-author
 strings, `writing as` pseudonyms, series text embedded in the author field -- is
 flagged for review rather than rewritten on a guess.
 
@@ -258,6 +292,18 @@ Library and Google Books. It is deliberately conservative:
   `POST /api/admin/enrich/apply`.
 - **Locked books are skipped**, so manual edits are never clobbered.
 - Rate-limited to one book per second (`ENRICH_RATE_MS` to adjust).
+- **Open Library is asked first, and the chain stops on an exact match.** The
+  lookups run in order -- Open Library by ISBN, Open Library search, Google
+  Books by ISBN, Google Books search -- and an exact match ends the chain, since
+  no later source can beat `exact`. Google Books is last on purpose: it enforces
+  a hard daily quota and Open Library publishes none, so the limited budget is
+  spent only when the free one came up short.
+- **A refusal is not an absence.** A rate limit, timeout, dropped connection or
+  upstream 5xx is treated as inconclusive: counted in `rate_limited` or
+  `upstream_errors` rather than `no_match`, and **not** stamped as attempted, so
+  the next sweep retries the book instead of writing it off on the strength of an
+  error. Only an upstream that answered and genuinely had nothing is recorded as
+  a miss. Individual lookups time out after 15 s (`ENRICH_HTTP_TIMEOUT_MS`).
 - **Backs off when Google Books runs out of quota.** After a quota response,
   Google Books is skipped until the quota resets (midnight Pacific for the daily
   limit) and lookups continue with Open Library alone. The search and enrichment
