@@ -9,7 +9,9 @@ func TestAuthorInversion(t *testing.T) {
 		{"Christie, Agatha", "Agatha Christie"},
 		{"Bujold, Lois McMaster", "Lois McMaster Bujold"},
 		{"Corey, James S. A.", "James S. A. Corey"},
-		{"Clarke, Arthur C", "Arthur C Clarke"},
+		// A bare initial now gains its period, unifying this with the
+		// "Arthur C. Clarke" spelling the rest of the library uses.
+		{"Clarke, Arthur C", "Arthur C. Clarke"},
 		{"Clark, Mary Higgins", "Mary Higgins Clark"},
 		{"Agatha Christie", "Agatha Christie"}, // already canonical, idempotent
 		{"  Spaced ,  Out  ", "Out Spaced"},
