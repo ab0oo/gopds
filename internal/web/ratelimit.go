@@ -3,13 +3,18 @@
 package web
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
 	"math"
+	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -392,3 +397,98 @@ func fetchWikipediaJSON(client *http.Client, endpoint string, target interface{}
 		return fetchJSON(client, endpoint, target)
 	})
 }
+
+// A lookup can fail without telling us anything about the book: the request
+// timed out, the connection dropped, or the upstream answered 5xx. Recording
+// that as "not found" is the same mistake as recording a 429 that way, and it
+// has the same consequence -- the book is written off and excluded from the
+// retry window. Open Library degrading to 8-24s per query against a 15s client
+// timeout is exactly how this shows up in practice.
+
+// inconclusiveError marks a lookup whose failure says nothing about the book.
+type inconclusiveError struct {
+	Source string
+	Err    error
+}
+
+func (e *inconclusiveError) Error() string {
+	return fmt.Sprintf("%s was unreachable: %v", e.Source, e.Err)
+}
+
+func (e *inconclusiveError) Unwrap() error { return e.Err }
+
+// isInconclusive reports whether an error means "we could not ask" rather than
+// "the answer is no". Rate pauses count: they are the deliberate variety.
+func isInconclusive(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isRatePaused(err) {
+		return true
+	}
+	var inc *inconclusiveError
+	if errors.As(err, &inc) {
+		return true
+	}
+	// A timeout, cancellation, or dropped connection.
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return true
+	}
+	// 5xx and 408 are the upstream failing, not answering.
+	var upstream *upstreamError
+	if errors.As(err, &upstream) {
+		if upstream.Status >= 500 || upstream.Status == http.StatusRequestTimeout {
+			return true
+		}
+	}
+	return false
+}
+
+// describeInconclusive names the failure for a status message.
+func describeInconclusive(err error) string {
+	if src := ratePausedSource(err); src != "" {
+		return src + " is rate limiting us"
+	}
+	var upstream *upstreamError
+	if errors.As(err, &upstream) && upstream.Status >= 500 {
+		return fmt.Sprintf("upstream returned %d", upstream.Status)
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "upstream timed out"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "upstream timed out"
+	}
+	return "upstream unreachable"
+}
+
+// enrichLookupTimeout is the default per-request budget for upstream lookups.
+const enrichLookupTimeout = 15 * time.Second
+
+// enrichHTTPTimeout is the per-request budget, overridable with
+// ENRICH_HTTP_TIMEOUT_MS. Open Library has been seen answering in 8-24s, which
+// exceeds the default and turns real matches into timeouts, so this is
+// adjustable without a rebuild.
+func enrichHTTPTimeout() time.Duration {
+	if v := strings.TrimSpace(os.Getenv("ENRICH_HTTP_TIMEOUT_MS")); v != "" {
+		if ms, err := strconv.Atoi(v); err == nil && ms > 0 {
+			return time.Duration(ms) * time.Millisecond
+		}
+	}
+	return enrichLookupTimeout
+}
+
+// openLibraryBase is a variable so tests can point lookups at a stub, the same
+// way googleBooksEndpoint does. Hitting the real service from a test makes the
+// test depend on an upstream's mood, which is precisely what this file exists
+// to stop mattering.
+var openLibraryBase = "https://openlibrary.org"

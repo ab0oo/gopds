@@ -1100,7 +1100,7 @@ func (s *Server) searchOpenLibrary(client *http.Client, q string, limit int) ([]
 	if limit <= 0 {
 		limit = 8
 	}
-	openLibraryURL := "https://openlibrary.org/search.json?limit=" + strconv.Itoa(limit) + "&q=" + url.QueryEscape(q)
+	openLibraryURL := openLibraryBase + "/search.json?limit=" + strconv.Itoa(limit) + "&q=" + url.QueryEscape(q)
 
 	var decoded openLibrarySearchResponse
 	if err := fetchOpenLibraryJSON(client, openLibraryURL, &decoded); err != nil {
@@ -1155,7 +1155,7 @@ func (s *Server) fetchOpenLibraryByISBN(client *http.Client, isbn string) (*meta
 		return nil, fmt.Errorf("invalid isbn")
 	}
 
-	editionURL := "https://openlibrary.org/isbn/" + url.PathEscape(isbn) + ".json"
+	editionURL := openLibraryBase + "/isbn/" + url.PathEscape(isbn) + ".json"
 	var edition openLibraryEditionResponse
 	if err := fetchOpenLibraryJSON(client, editionURL, &edition); err != nil {
 		return nil, err
@@ -1204,7 +1204,7 @@ func (s *Server) fetchOpenLibraryWork(client *http.Client, workKey string) (*ope
 		}
 	}
 
-	workURL := "https://openlibrary.org" + workKey + ".json"
+	workURL := openLibraryBase + workKey + ".json"
 	var work openLibraryWorkResponse
 	if err := fetchOpenLibraryJSON(client, workURL, &work); err != nil {
 		return nil, err
@@ -2389,7 +2389,7 @@ func fetchOpenLibrarySearchCoverCandidates(client *http.Client, query string, li
 	if limit <= 0 {
 		limit = 8
 	}
-	openLibraryURL := "https://openlibrary.org/search.json?limit=" + strconv.Itoa(limit) + "&q=" + url.QueryEscape(query)
+	openLibraryURL := openLibraryBase + "/search.json?limit=" + strconv.Itoa(limit) + "&q=" + url.QueryEscape(query)
 	var decoded openLibrarySearchResponse
 	if err := fetchOpenLibraryJSON(client, openLibraryURL, &decoded); err != nil {
 		return nil, err

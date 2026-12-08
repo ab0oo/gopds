@@ -42,7 +42,11 @@ type enrichStatus struct {
 	// RateLimited counts books skipped because an upstream refused us. These
 	// are not failures of the book and are deliberately left unstamped, so the
 	// next sweep retries them instead of writing them off for a week.
-	RateLimited int          `json:"rate_limited"`
+	RateLimited int `json:"rate_limited"`
+	// Unreachable counts books whose lookups failed for reasons that say
+	// nothing about the book -- timeouts, dropped connections, upstream 5xx.
+	// Like rate limits these are left unstamped so a later sweep retries them.
+	Unreachable int          `json:"upstream_errors"`
 	Errors      int          `json:"errors"`
 	Notice      string       `json:"notice,omitempty"`
 	RateNotices []rateNotice `json:"rate_notices,omitempty"`
@@ -203,7 +207,7 @@ func (s *Server) runEnrichment(limit, offset int, retryAfter time.Duration, appl
 			rate = time.Duration(ms) * time.Millisecond
 		}
 	}
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := &http.Client{Timeout: enrichHTTPTimeout()}
 	ticker := time.NewTicker(rate)
 	defer ticker.Stop()
 
@@ -237,6 +241,13 @@ func (s *Server) runEnrichment(limit, offset int, retryAfter time.Duration, appl
 	}
 
 	done := "Enrichment complete."
+	e.mu.Lock()
+	unreachable := e.status.Unreachable
+	e.mu.Unlock()
+	if unreachable > 0 {
+		done += fmt.Sprintf(" %d book(s) could not be looked up (upstream timeouts or errors);"+
+			" they were left unstamped and will be retried.", unreachable)
+	}
 	if n := rateNoticeText(); n != "" {
 		done += " " + n
 	}
@@ -281,10 +292,19 @@ func (s *Server) enrichOneBook(client *http.Client, book database.Book, apply bo
 		Identifier: isbn,
 	}
 
-	best, bestConf, rateErr := s.bestCandidate(client, local, isbn)
-	if rateErr != nil {
+	best, bestConf, lookupErr := s.bestCandidate(client, local, isbn)
+	if lookupErr != nil {
+		// We never got an answer, so we have learned nothing about this book.
+		// Leaving it unstamped is the whole point: a stamped book drops out of
+		// the retry window for a week on the strength of a failure that was
+		// ours, not the catalogue's.
 		stamp = false
-		e.bump(func(st *enrichStatus) { st.RateLimited++ })
+		if isRatePaused(lookupErr) {
+			e.bump(func(st *enrichStatus) { st.RateLimited++ })
+		} else {
+			e.bump(func(st *enrichStatus) { st.Unreachable++ })
+			log.Printf("enrich: book %d inconclusive: %s", book.ID, describeInconclusive(lookupErr))
+		}
 		return
 	}
 	if best == nil || bestConf == normalize.ConfidenceNone {
@@ -343,10 +363,21 @@ func (s *Server) bestCandidate(client *http.Client, local normalize.MatchInput, 
 	// Remembered so the caller can tell "upstream refused us" apart from
 	// "upstream has never heard of this book". Collapsing the two is what let
 	// a quota blip look like thousands of unfindable books.
-	var rateErr error
+	// A failure we could not complete is remembered separately from a clean
+	// "no results": only the latter is evidence about the book.
+	var rateErr, incErr error
 	note := func(err error) {
-		if rateErr == nil && isRatePaused(err) {
-			rateErr = err
+		if err == nil {
+			return
+		}
+		if isRatePaused(err) {
+			if rateErr == nil {
+				rateErr = err
+			}
+			return
+		}
+		if isInconclusive(err) && incErr == nil {
+			incErr = err
 		}
 	}
 
@@ -391,9 +422,15 @@ func (s *Server) bestCandidate(client *http.Client, local normalize.MatchInput, 
 			best = &results[i]
 		}
 	}
-	// Only report the refusal when it actually cost us an answer.
-	if best == nil && rateErr != nil {
-		return nil, normalize.ConfidenceNone, rateErr
+	// Only report the failure when it actually cost us an answer: a book
+	// matched by one source does not care that another was unreachable.
+	if best == nil {
+		if rateErr != nil {
+			return nil, normalize.ConfidenceNone, rateErr
+		}
+		if incErr != nil {
+			return nil, normalize.ConfidenceNone, incErr
+		}
 	}
 	return best, bestConf, nil
 }

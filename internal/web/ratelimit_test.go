@@ -3,8 +3,11 @@
 package web
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -270,3 +273,89 @@ func TestEnrichStampsAttemptedOnRealNoMatch(t *testing.T) {
 }
 
 func itoa(i int) string { return strconv.Itoa(i) }
+
+// A timeout says nothing about the book, so it must not be recorded as a
+// no-match and must not stamp attempted_at. Open Library answering in 8-24s
+// against a 15s client budget is how this arises in practice.
+func TestEnrichDoesNotStampAttemptedOnTimeout(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	prevOL, prevGB := openLibraryGate, googleBooks
+	openLibraryGate = &rateGate{Source: "Open Library", nowFn: func() time.Time { return now }}
+	googleBooks = newGoogleBooksGate(func() time.Time { return now })
+	prevEndpoint := googleBooksEndpoint
+
+	// Both upstreams hang past the client's patience.
+	prevOLBase := openLibraryBase
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(2 * time.Second)
+	}))
+	googleBooksEndpoint = slow.URL
+	openLibraryBase = slow.URL
+	t.Setenv("ENRICH_HTTP_TIMEOUT_MS", "150")
+	t.Cleanup(func() {
+		slow.Close()
+		openLibraryGate, googleBooks, googleBooksEndpoint = prevOL, prevGB, prevEndpoint
+		openLibraryBase = prevOLBase
+	})
+
+	db, id, _ := agentFixture(t, `<dc:title>Dream Park</dc:title><dc:creator>Larry Niven</dc:creator>`)
+	if err := db.SaveEnrichmentScore(id, 10, "no_description"); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{db: db}
+	book, err := db.GetBookByID(itoa(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	client := &http.Client{Timeout: 150 * time.Millisecond}
+	s.enrichOneBook(client, *book, false)
+
+	books, err := db.GetBooksNeedingWork(10, 0, now.Add(-time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(books) != 1 {
+		t.Fatalf("book was stamped after a timeout; it would be skipped for a week. "+
+			"queue size = %d, want 1", len(books))
+	}
+	st := s.enrichState().status
+	if st.Unreachable != 1 {
+		t.Errorf("upstream_errors = %d, want 1", st.Unreachable)
+	}
+	if st.NoMatch != 0 {
+		t.Errorf("no_match = %d, want 0: a timeout is not an absence", st.NoMatch)
+	}
+}
+
+func TestIsInconclusiveClassification(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"rate pause", &ratePausedError{Source: "Open Library"}, true},
+		{"deadline", context.DeadlineExceeded, true},
+		{"upstream 503", &upstreamError{Status: 503}, true},
+		{"upstream 408", &upstreamError{Status: 408}, true},
+		{"upstream 404", &upstreamError{Status: 404}, false},
+		{"url error", &url.Error{Op: "Get", Err: context.DeadlineExceeded}, true},
+		{"plain error", errors.New("bad json"), false},
+	}
+	for _, c := range cases {
+		if got := isInconclusive(c.err); got != c.want {
+			t.Errorf("%s: isInconclusive = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestEnrichHTTPTimeoutOverride(t *testing.T) {
+	if got := enrichHTTPTimeout(); got != enrichLookupTimeout {
+		t.Errorf("default = %s, want %s", got, enrichLookupTimeout)
+	}
+	t.Setenv("ENRICH_HTTP_TIMEOUT_MS", "45000")
+	if got := enrichHTTPTimeout(); got != 45*time.Second {
+		t.Errorf("override = %s, want 45s", got)
+	}
+}
