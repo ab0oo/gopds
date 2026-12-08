@@ -381,30 +381,60 @@ func (s *Server) bestCandidate(client *http.Client, local normalize.MatchInput, 
 		}
 	}
 
+	// Open Library first, then Google Books -- and stop as soon as a match is
+	// exact.
+	//
+	// Both orderings matter for one reason: the Google Books free tier allows
+	// 1,000 queries a day, and a sweep of this library needs several thousand.
+	// Open Library has no such ceiling, so it is asked first; Google is only
+	// consulted for books Open Library could not resolve. ConfidenceExact is
+	// the top of the scale, so once one is in hand no later lookup can improve
+	// on it and every further request is spent for nothing.
+	bestSoFar := normalize.ConfidenceNone
+	consider := func(cs []metadataCandidate) bool {
+		results = append(results, cs...)
+		for _, c := range cs {
+			conf := normalize.Match(local, normalize.MatchCandidate{
+				Title:      c.Title,
+				Author:     c.Author,
+				Identifier: scanner.ISBNFromString(c.Identifier),
+			})
+			if conf > bestSoFar {
+				bestSoFar = conf
+			}
+		}
+		return bestSoFar == normalize.ConfidenceExact
+	}
+
+	query := strings.TrimSpace(local.Title + " " + local.Author)
+	done := false
+
 	if isbn != "" {
 		c, err := s.fetchOpenLibraryByISBN(client, isbn)
 		note(err)
 		if err == nil && c != nil {
-			results = append(results, *c)
-		}
-		gb, err := s.fetchGoogleBooks(client, "isbn:"+isbn, 3, "googlebooks:isbn")
-		note(err)
-		if err == nil {
-			results = append(results, gb...)
+			done = consider([]metadataCandidate{*c})
 		}
 	}
-
-	query := strings.TrimSpace(local.Title + " " + local.Author)
-	if query != "" {
+	if !done && query != "" {
 		ol, err := s.searchOpenLibrary(client, query, 5)
 		note(err)
 		if err == nil {
-			results = append(results, ol...)
+			done = consider(ol)
 		}
+	}
+	if !done && isbn != "" {
+		gb, err := s.fetchGoogleBooks(client, "isbn:"+isbn, 3, "googlebooks:isbn")
+		note(err)
+		if err == nil {
+			done = consider(gb)
+		}
+	}
+	if !done && query != "" {
 		gb, err := s.fetchGoogleBooks(client, query, 5, "googlebooks:search")
 		note(err)
 		if err == nil {
-			results = append(results, gb...)
+			consider(gb)
 		}
 	}
 

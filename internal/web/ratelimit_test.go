@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ab0oo/gopds/internal/normalize"
 )
 
 func testGate(now *time.Time) *rateGate {
@@ -357,5 +359,75 @@ func TestEnrichHTTPTimeoutOverride(t *testing.T) {
 	t.Setenv("ENRICH_HTTP_TIMEOUT_MS", "45000")
 	if got := enrichHTTPTimeout(); got != 45*time.Second {
 		t.Errorf("override = %s, want 45s", got)
+	}
+}
+
+// Google Books allows 1,000 queries a day and a full sweep of a few thousand
+// books needs several times that, so it must only be consulted for books Open
+// Library could not resolve -- and never after a match is already exact.
+func TestBestCandidateStopsOnExactAndPrefersOpenLibrary(t *testing.T) {
+	var olHits, gbHits atomic.Int32
+
+	ol := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		olHits.Add(1)
+		// An exact title+author match, which nothing later can beat.
+		_, _ = w.Write([]byte(`{"numFound":1,"docs":[{"title":"Dream Park",
+			"author_name":["Larry Niven"],"isbn":["9780441166602"]}]}`))
+	}))
+	gb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gbHits.Add(1)
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	prevOL, prevGB := openLibraryBase, googleBooksEndpoint
+	openLibraryBase, googleBooksEndpoint = ol.URL, gb.URL
+	t.Cleanup(func() {
+		ol.Close()
+		gb.Close()
+		openLibraryBase, googleBooksEndpoint = prevOL, prevGB
+	})
+
+	s := &Server{}
+	_, conf, err := s.bestCandidate(http.DefaultClient,
+		normalize.MatchInput{Title: "Dream Park", Author: "Larry Niven"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conf != normalize.ConfidenceExact {
+		t.Fatalf("confidence = %v, want exact", conf)
+	}
+	if got := gbHits.Load(); got != 0 {
+		t.Errorf("Google Books queried %d times; an exact Open Library match must "+
+			"make it unnecessary", got)
+	}
+	if got := olHits.Load(); got == 0 {
+		t.Error("Open Library was never asked")
+	}
+}
+
+// Without an exact match, Google Books is still consulted.
+func TestBestCandidateFallsThroughToGoogleBooks(t *testing.T) {
+	var gbHits atomic.Int32
+	ol := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"numFound":0,"docs":[]}`))
+	}))
+	gb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gbHits.Add(1)
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	prevOL, prevGB := openLibraryBase, googleBooksEndpoint
+	openLibraryBase, googleBooksEndpoint = ol.URL, gb.URL
+	t.Cleanup(func() {
+		ol.Close()
+		gb.Close()
+		openLibraryBase, googleBooksEndpoint = prevOL, prevGB
+	})
+
+	s := &Server{}
+	if _, _, err := s.bestCandidate(http.DefaultClient,
+		normalize.MatchInput{Title: "Nonexistent", Author: "Nobody"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if gbHits.Load() == 0 {
+		t.Error("Google Books must still be tried when Open Library finds nothing")
 	}
 }
