@@ -31,11 +31,11 @@ const wikidataTooManyBody = `<head>
 func stubWikidata(t *testing.T, now *time.Time, handler http.HandlerFunc) string {
 	t.Helper()
 	srv := httptest.NewServer(handler)
-	prev := wikidata
-	wikidata = &wikidataGate{now: func() time.Time { return *now }}
+	prev := wikidataGate
+	wikidataGate = newWikidataGate(func() time.Time { return *now })
 	t.Cleanup(func() {
 		srv.Close()
-		wikidata = prev
+		wikidataGate = prev
 	})
 	return srv.URL
 }
@@ -54,9 +54,9 @@ func TestWikidataTooManyRequestsPausesLookups(t *testing.T) {
 
 	var res wikidataSearchResponse
 	err := fetchWikidataJSON(http.DefaultClient, endpoint, &res)
-	var paused *wikidataPausedError
+	var paused *ratePausedError
 	if !errors.As(err, &paused) {
-		t.Fatalf("got %v, want a wikidataPausedError", err)
+		t.Fatalf("got %v, want a ratePausedError", err)
 	}
 	if want := now.Add(120 * time.Second); !paused.Until.Equal(want) {
 		t.Fatalf("paused until %s, want %s", paused.Until, want)
@@ -86,7 +86,7 @@ func TestWikidataRetryAfterHeaderWins(t *testing.T) {
 	})
 
 	var res wikidataSearchResponse
-	var paused *wikidataPausedError
+	var paused *ratePausedError
 	if err := fetchWikidataJSON(http.DefaultClient, endpoint, &res); !errors.As(err, &paused) {
 		t.Fatalf("got %v", err)
 	}
@@ -103,11 +103,11 @@ func TestWikidataOtherErrorsDoNotPause(t *testing.T) {
 
 	var res wikidataSearchResponse
 	err := fetchWikidataJSON(http.DefaultClient, endpoint, &res)
-	var paused *wikidataPausedError
+	var paused *ratePausedError
 	if err == nil || errors.As(err, &paused) {
 		t.Fatalf("got %v, want a plain upstream error", err)
 	}
-	if wikidata.check() != nil {
+	if wikidataGate.check() != nil {
 		t.Fatal("a 502 must not pause lookups")
 	}
 }
@@ -122,7 +122,7 @@ func TestWriteWikidataPaused(t *testing.T) {
 	}
 
 	rec = httptest.NewRecorder()
-	if !writeWikidataPaused(rec, &wikidataPausedError{Until: now.Add(90*time.Second + time.Millisecond)}) {
+	if !writeWikidataPaused(rec, &ratePausedError{Source: "Wikidata", Until: now.Add(90*time.Second + time.Millisecond)}) {
 		t.Fatal("did not write the pause")
 	}
 	if rec.Code != http.StatusTooManyRequests {
@@ -143,7 +143,7 @@ func TestSeriesHandlersReportWikidataPause(t *testing.T) {
 	stubWikidata(t, &now, func(http.ResponseWriter, *http.Request) {
 		t.Error("a request was sent while paused")
 	})
-	_ = wikidata.pause(45 * time.Second)
+	_ = wikidataGate.pause(&upstreamError{Status: http.StatusTooManyRequests, RetryAfter: 45 * time.Second}, "")
 
 	db, err := database.New(filepath.Join(t.TempDir(), "gopds.db"))
 	if err != nil {

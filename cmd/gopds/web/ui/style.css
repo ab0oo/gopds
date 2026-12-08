@@ -1081,3 +1081,22 @@ button {
     background: rgba(91, 192, 190, 0.14);
     color: var(--accent);
 }
+
+/* Rate-limit banner. Upstream throttling is not an error in the library, so it
+   reads as a warning the user can wait out rather than a failure. */
+.rate-banner {
+    position: sticky;
+    top: 0;
+    z-index: 60;
+    padding: 0.6rem 1rem;
+    background: #4a3a10;
+    color: #ffd98a;
+    border-bottom: 1px solid #6b5518;
+    font-size: 0.9rem;
+    line-height: 1.35;
+    text-align: center;
+}
+
+.rate-banner.hidden {
+    display: none;
+}

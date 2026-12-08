@@ -3,7 +3,6 @@
 package web
 
 import (
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -27,7 +26,7 @@ func stubGoogleBooks(t *testing.T, now time.Time, handler http.HandlerFunc) {
 	srv := httptest.NewServer(handler)
 	prevEndpoint, prevGate := googleBooksEndpoint, googleBooks
 	googleBooksEndpoint = srv.URL
-	googleBooks = &googleBooksGate{now: func() time.Time { return now }}
+	googleBooks = newGoogleBooksGate(func() time.Time { return now })
 	t.Cleanup(func() {
 		srv.Close()
 		googleBooksEndpoint, googleBooks = prevEndpoint, prevGate
@@ -45,8 +44,8 @@ func TestGoogleBooksDailyQuotaPausesUntilPacificMidnight(t *testing.T) {
 
 	var decoded googleBooksResponse
 	err := fetchGoogleBooksVolumes(http.DefaultClient, "mitosis", 5, &decoded)
-	if !errors.Is(err, errGoogleBooksPaused) {
-		t.Fatalf("first call: got %v, want errGoogleBooksPaused", err)
+	if !isRatePaused(err) {
+		t.Fatalf("first call: got %v, want a rate pause", err)
 	}
 
 	want := time.Date(2026, 10, 7, 7, 0, 0, 0, time.UTC) // midnight PDT
@@ -57,8 +56,8 @@ func TestGoogleBooksDailyQuotaPausesUntilPacificMidnight(t *testing.T) {
 		t.Fatal("expected a notice while paused")
 	}
 
-	if err := fetchGoogleBooksVolumes(http.DefaultClient, "mitosis", 5, &decoded); !errors.Is(err, errGoogleBooksPaused) {
-		t.Fatalf("second call: got %v, want errGoogleBooksPaused", err)
+	if err := fetchGoogleBooksVolumes(http.DefaultClient, "mitosis", 5, &decoded); !isRatePaused(err) {
+		t.Fatalf("second call: got %v, want a rate pause", err)
 	}
 	if got := hits.Load(); got != 1 {
 		t.Fatalf("upstream hit %d times, want 1", got)
@@ -79,14 +78,14 @@ func TestGoogleBooksResumesAfterPause(t *testing.T) {
 	})
 
 	var decoded googleBooksResponse
-	if err := fetchGoogleBooksVolumes(http.DefaultClient, "q", 5, &decoded); !errors.Is(err, errGoogleBooksPaused) {
-		t.Fatalf("got %v, want errGoogleBooksPaused", err)
+	if err := fetchGoogleBooksVolumes(http.DefaultClient, "q", 5, &decoded); !isRatePaused(err) {
+		t.Fatalf("got %v, want a rate pause", err)
 	}
 	if got, want := googleBooks.PausedUntil(), now.Add(30*time.Second); !got.Equal(want) {
 		t.Fatalf("paused until %s, want %s", got, want)
 	}
 
-	googleBooks.now = func() time.Time { return now.Add(31 * time.Second) }
+	googleBooks.nowFn = func() time.Time { return now.Add(31 * time.Second) }
 	if err := fetchGoogleBooksVolumes(http.DefaultClient, "q", 5, &decoded); err != nil {
 		t.Fatalf("after pause: %v", err)
 	}
@@ -102,7 +101,7 @@ func TestGoogleBooksOtherErrorsDoNotPause(t *testing.T) {
 
 	var decoded googleBooksResponse
 	err := fetchGoogleBooksVolumes(http.DefaultClient, "q", 5, &decoded)
-	if err == nil || errors.Is(err, errGoogleBooksPaused) {
+	if err == nil || isRatePaused(err) {
 		t.Fatalf("got %v, want a plain upstream error", err)
 	}
 	if !googleBooks.PausedUntil().IsZero() {

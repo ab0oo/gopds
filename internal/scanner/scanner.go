@@ -54,10 +54,17 @@ type OPF struct {
 }
 
 type EPUBMetadata struct {
-	Title       string   `json:"title"`
-	Author      string   `json:"author"`
-	Language    string   `json:"language"`
-	Identifier  string   `json:"identifier"`
+	Title  string `json:"title"`
+	Author string `json:"author"`
+	// Authors is every dc:creator in file order, with Author as the primary.
+	// A caller that round-trips metadata needs the whole list, or writing back
+	// what it read silently drops a book's co-authors.
+	Authors    []string `json:"authors"`
+	Language   string   `json:"language"`
+	Identifier string   `json:"identifier"`
+	// Identifiers is every dc:identifier in file order. Identifier is the
+	// preferred one (an ISBN where there is one), not the only one.
+	Identifiers []string `json:"identifiers"`
 	Publisher   string   `json:"publisher"`
 	Date        string   `json:"date"`
 	Description string   `json:"description"`
@@ -67,10 +74,18 @@ type EPUBMetadata struct {
 }
 
 type MetadataUpdate struct {
-	Title       string
-	Creator     string
-	Language    string
-	Identifier  string
+	Title    string
+	Creator  string
+	Language string
+	// Creators, when non-empty, is the authoritative list of contributors and
+	// takes precedence over Creator. It exists so a caller can edit a
+	// co-authored book without the single-value field flattening it.
+	Creators   []string
+	Identifier string
+	// Identifiers, when non-empty, is the authoritative list and takes
+	// precedence over Identifier -- an ISBN and the reader's UUID can both be
+	// kept deliberately rather than by accident.
+	Identifiers []string
 	Publisher   string
 	Date        string
 	Description string
@@ -165,8 +180,10 @@ func ExtractLiveMetadata(epubPath string) (*EPUBMetadata, error) {
 	return &EPUBMetadata{
 		Title:       extractFirstTagValue(metaBlock, "title"),
 		Author:      primaryAuthor(metaBlock),
+		Authors:     extractAllTagValues(metaBlock, "creator"),
 		Language:    extractFirstTagValue(metaBlock, "language"),
 		Identifier:  identifier,
+		Identifiers: extractAllTagValues(metaBlock, "identifier"),
 		Publisher:   extractFirstTagValue(metaBlock, "publisher"),
 		Date:        extractFirstTagValue(metaBlock, "date"),
 		Description: extractFirstTagValue(metaBlock, "description"),
@@ -290,12 +307,35 @@ func rewriteEPUBOPF(epubPath string, rewrite func([]byte) ([]byte, error)) (*EPU
 		return nil, err
 	}
 
+	if err := preserveFileMode(epubPath, tempPath); err != nil {
+		return nil, err
+	}
 	if err := os.Rename(tempPath, epubPath); err != nil {
 		return nil, err
 	}
 	cleanupTemp = false
 
 	return ExtractLiveMetadata(epubPath)
+}
+
+// preserveFileMode copies the original file's permission bits onto the
+// replacement before it is renamed into place.
+//
+// os.CreateTemp makes 0600 files, and the rename carries that mode onto the
+// library file. A whole library rewritten this way becomes readable only by
+// the account the server runs as, locking out every other reader on the box.
+// Ownership cannot be restored without privileges we do not have, so the mode
+// is what we keep.
+func preserveFileMode(originalPath, replacementPath string) error {
+	info, err := os.Stat(originalPath)
+	if err != nil {
+		// A brand new file has no mode to inherit; leave the default alone.
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	return os.Chmod(replacementPath, info.Mode().Perm())
 }
 
 func readOPFContent(epubPath string) ([]byte, string, error) {
@@ -369,9 +409,17 @@ func rewriteOPFMetadata(opfContent []byte, update MetadataUpdate) ([]byte, error
 	newInner := metadataInner
 
 	newInner, changed = setSingleTag(newInner, "title", update.Title, changed)
-	newInner, changed = setSingleTag(newInner, "creator", update.Creator, changed)
+	if len(update.Creators) > 0 {
+		newInner, changed = setPrimaryTagList(newInner, "creator", update.Creators, changed)
+	} else {
+		newInner, changed = setPrimaryTag(newInner, "creator", update.Creator, changed)
+	}
 	newInner, changed = setSingleTag(newInner, "language", update.Language, changed)
-	newInner, changed = setSingleTag(newInner, "identifier", update.Identifier, changed)
+	if len(update.Identifiers) > 0 {
+		newInner, changed = setPrimaryTagList(newInner, "identifier", update.Identifiers, changed)
+	} else {
+		newInner, changed = setPrimaryTag(newInner, "identifier", update.Identifier, changed)
+	}
 	newInner, changed = setSingleTag(newInner, "publisher", update.Publisher, changed)
 	newInner, changed = setSingleTag(newInner, "date", update.Date, changed)
 	newInner, changed = setSingleTag(newInner, "description", update.Description, changed)
@@ -565,6 +613,121 @@ func setSingleTag(metadata []byte, tag string, value string, changed bool) ([]by
 	return metadata, changed
 }
 
+// setPrimaryTag updates the first occurrence of a repeatable Dublin Core
+// element and leaves any later occurrences alone.
+//
+// EPUBs legitimately carry more than one <dc:creator> (co-authors,
+// illustrators, translators) and more than one <dc:identifier> (a publisher
+// ISBN alongside the reader's UUID). The editing API carries a single primary
+// value for each, so replacing every occurrence deletes the rest: editing the
+// author of a Niven & Barnes book used to drop Barnes from the file. Only the
+// primary element's text is rewritten here, and its attributes (opf:role,
+// opf:file-as, id) are preserved along with it.
+//
+// An empty value leaves the existing elements untouched, since a blank primary
+// value means "no opinion" rather than "delete the contributors". Callers that
+// genuinely want a single-valued field removed use setSingleTag.
+func setPrimaryTag(metadata []byte, tag string, value string, changed bool) ([]byte, bool) {
+	value = strings.TrimSpace(value)
+	patterns := []*regexp.Regexp{
+		regexp.MustCompile(fmt.Sprintf(`(?is)(<dc:%s\b[^>]*>)(.*?)(</dc:%s>)`, regexp.QuoteMeta(tag), regexp.QuoteMeta(tag))),
+		regexp.MustCompile(fmt.Sprintf(`(?is)(<%s\b[^>]*>)(.*?)(</%s>)`, regexp.QuoteMeta(tag), regexp.QuoteMeta(tag))),
+	}
+
+	for _, re := range patterns {
+		loc := re.FindSubmatchIndex(metadata)
+		if loc == nil {
+			continue
+		}
+		if value == "" {
+			return metadata, changed
+		}
+		escaped, _ := xmlEscape(value)
+		// loc[4]:loc[5] spans the inner text of the first match, so the open
+		// tag with its attributes and every later element survive untouched.
+		out := make([]byte, 0, len(metadata)+len(escaped))
+		out = append(out, metadata[:loc[4]]...)
+		out = append(out, escaped...)
+		out = append(out, metadata[loc[5]:]...)
+		return out, true
+	}
+
+	if value != "" {
+		escaped, _ := xmlEscape(value)
+		metadata = append(metadata, []byte("\n<dc:"+tag+">"+escaped+"</dc:"+tag+">")...)
+		return metadata, true
+	}
+
+	return metadata, changed
+}
+
+// setPrimaryTagList writes an explicit, ordered list of values for a
+// repeatable element. The first existing element keeps its attributes and
+// takes values[0]; any further existing elements are replaced by the rest of
+// the list. This is the path a caller takes when it genuinely knows the whole
+// contributor or identifier set, as opposed to editing just the primary.
+func setPrimaryTagList(metadata []byte, tag string, values []string, changed bool) ([]byte, bool) {
+	cleaned := make([]string, 0, len(values))
+	seen := map[string]struct{}{}
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			continue
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		cleaned = append(cleaned, v)
+	}
+	if len(cleaned) == 0 {
+		return metadata, changed
+	}
+
+	patterns := []struct {
+		re     *regexp.Regexp
+		prefix string
+	}{
+		{re: regexp.MustCompile(fmt.Sprintf(`(?is)(<dc:%s\b[^>]*>)(.*?)(</dc:%s>)`, regexp.QuoteMeta(tag), regexp.QuoteMeta(tag))), prefix: "dc:" + tag},
+		{re: regexp.MustCompile(fmt.Sprintf(`(?is)(<%s\b[^>]*>)(.*?)(</%s>)`, regexp.QuoteMeta(tag), regexp.QuoteMeta(tag))), prefix: tag},
+	}
+
+	for _, p := range patterns {
+		locs := p.re.FindAllSubmatchIndex(metadata, -1)
+		if len(locs) == 0 {
+			continue
+		}
+		// Rewrite the primary in place, drop the remaining existing elements,
+		// then append whatever is left of the list.
+		first := locs[0]
+		escaped, _ := xmlEscape(cleaned[0])
+		out := make([]byte, 0, len(metadata)+len(escaped))
+		out = append(out, metadata[:first[4]]...)
+		out = append(out, escaped...)
+		out = append(out, metadata[first[5]:]...)
+
+		if len(locs) > 1 {
+			// Recompute on the rewritten buffer: the primary's new text may
+			// have shifted every later offset.
+			again := p.re.FindAllSubmatchIndex(out, -1)
+			for i := len(again) - 1; i >= 1; i-- {
+				out = append(out[:again[i][0]], out[again[i][1]:]...)
+			}
+		}
+		for _, v := range cleaned[1:] {
+			esc, _ := xmlEscape(v)
+			out = append(out, []byte("\n<"+p.prefix+">"+esc+"</"+p.prefix+">")...)
+		}
+		return out, true
+	}
+
+	for _, v := range cleaned {
+		esc, _ := xmlEscape(v)
+		metadata = append(metadata, []byte("\n<dc:"+tag+">"+esc+"</dc:"+tag+">")...)
+	}
+	return metadata, true
+}
+
 func setMultiTag(metadata []byte, tag string, values []string, changed bool) ([]byte, bool) {
 	prefix := "dc:" + tag
 	dcRe := regexp.MustCompile(fmt.Sprintf(`(?is)<dc:%s\b[^>]*>.*?</dc:%s>`, regexp.QuoteMeta(tag), regexp.QuoteMeta(tag)))
@@ -707,9 +870,17 @@ func (s *Scanner) Start(root string) error {
 		if err != nil || meta == nil || meta.Title == "" {
 			stats.NoMeta++
 			log.Printf("⚠  Metadata missing for %s, using filename.", d.Name())
+			// The library is laid out <Author>/<Title>/book.epub, so the
+			// folder names the author more reliably than parsing the filename
+			// does -- and far more usefully than "Unknown Author", which also
+			// left the author's name stranded in the title.
+			creator := authorFromLibraryPath(realPath, path)
+			if creator == "" {
+				creator = "Unknown Author"
+			}
 			meta = &OPF{
 				Title:   strings.TrimSuffix(d.Name(), filepath.Ext(d.Name())),
-				Creator: "Unknown Author",
+				Creator: creator,
 			}
 		}
 
@@ -717,11 +888,20 @@ func (s *Scanner) Start(root string) error {
 		// no network, no guessing. Anything ambiguous is flagged for review
 		// rather than rewritten.
 		authorRes := normalize.Author(meta.Creator)
+		// The author's own name inside its title is a filename convention that
+		// leaked into metadata. It comes off before series parsing, because a
+		// leading author blocks the series prefix from matching at all:
+		// "Jonathan Kellerman - [Alex Delaware 01] - When the Bough Breaks"
+		// yields no series until the author is out of the way.
+		rawTitle := normalize.StripAuthorFromTitle(meta.Title, authorRes.Value)
 		// Calibre and friends record the series in <meta name="calibre:series">.
 		// Prefer that over anything parsed out of the title.
-		titleRes := normalize.Title(meta.Title,
+		titleRes := normalize.Title(rawTitle,
 			metaContentByName(meta, "calibre:series"),
 			metaContentByName(meta, "calibre:series_index"))
+		if rawTitle != meta.Title {
+			titleRes.Changed = true
+		}
 		if authorRes.Changed || titleRes.Changed {
 			stats.Normalized++
 		}
@@ -1318,6 +1498,9 @@ func writeNormalizedCoverToEPUB(epubPath, opfPath string, opf OPF, opfDir string
 	if err := tempFile.Close(); err != nil {
 		return err
 	}
+	if err := preserveFileMode(epubPath, tempPath); err != nil {
+		return err
+	}
 	if err := os.Rename(tempPath, epubPath); err != nil {
 		return err
 	}
@@ -1783,4 +1966,22 @@ func RescoreBook(book database.Book, epubPath string) normalize.QualityResult {
 	}
 
 	return ScoreBook(book, book.ID, identifier, series, seriesIndex, authorFlag, titleFlag)
+}
+
+// authorFromLibraryPath returns the author implied by the library layout,
+// which is <Author>/<Title>/book.epub. It is the library's own organizing
+// decision, so it beats parsing a filename.
+//
+// An empty string means the file does not sit under an author directory -- it
+// is loose in the library root, or the path could not be made relative.
+func authorFromLibraryPath(root, bookPath string) string {
+	rel, err := filepath.Rel(root, bookPath)
+	if err != nil {
+		return ""
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if len(parts) < 2 {
+		return "" // directly in the root: no author folder to read
+	}
+	return strings.TrimSpace(parts[0])
 }

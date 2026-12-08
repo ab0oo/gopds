@@ -77,6 +77,7 @@ const App = {
         authBtn: document.getElementById('auth-btn'),
         authStatus: document.getElementById('auth-status'),
         reviewBtn: document.getElementById('review-btn'),
+        rateBanner: document.getElementById('rate-limit-banner'),
         groupSeriesToggle: document.getElementById('group-series')
     },
 
@@ -1029,6 +1030,13 @@ const App = {
         this.ui.coverModalStatus.textContent = 'Searching online covers (Wikipedia/Open Library)...';
         try {
             const response = await fetch(`/api/books/${this.coverModalBookId}/covers/online`);
+            if (response.status === 429) {
+                const secs = this.noteRateLimit(response, 'Cover art hosts');
+                this.ui.coverModalStatus.textContent =
+                    `Cover sources are rate limiting us. Try again in ${secs}s.`;
+                this.ui.coverFetchOnline.disabled = false;
+                return;
+            }
             console.info('[covers] online lookup response', {
                 bookId: this.coverModalBookId,
                 status: response.status,
@@ -1289,6 +1297,11 @@ const App = {
                 params.set('isbn', isbn);
             }
             const response = await fetch(`/api/openlibrary/search?${params.toString()}`);
+            if (response.status === 429) {
+                const secs = this.noteRateLimit(response, 'Metadata sources');
+                this.ui.olStatus.textContent = `Metadata sources are rate limiting us. Try again in ${secs}s.`;
+                return;
+            }
             if (!response.ok) {
                 const msg = await response.text();
                 throw new Error(msg || `Open Library lookup failed (${response.status})`);
@@ -1417,23 +1430,82 @@ const App = {
     // Wikidata answers 429 when it is called too often and bans clients that
     // keep going, so after one both lookup buttons stay off until its
     // Retry-After has passed, with a countdown in place of the error.
-    holdWikidataButtons(seconds) {
-        this.wikidataHoldUntil = Date.now() + seconds * 1000;
-        clearInterval(this.wikidataHoldTimer);
+    // Any upstream can rate limit us, and an empty result during a throttle is
+    // not an empty catalogue. One banner reports whichever source is limiting,
+    // counts down, and clears itself.
+    noteRateLimit(response, fallbackSource) {
+        const secs = parseInt(response.headers.get('Retry-After'), 10) || 60;
+        const source = response.headers.get('X-RateLimit-Source') || fallbackSource || 'An upstream service';
+        this.showRateLimit(source, secs);
+        return secs;
+    },
+
+    showRateLimit(source, seconds) {
+        const until = Date.now() + seconds * 1000;
+        this.rateHolds = this.rateHolds || {};
+        // Keep the longest outstanding hold per source.
+        if (!this.rateHolds[source] || this.rateHolds[source] < until) {
+            this.rateHolds[source] = until;
+        }
+        if (/wikidata/i.test(source)) {
+            this.wikidataHoldUntil = Math.max(this.wikidataHoldUntil || 0, until);
+        }
+        this.startRateTicker();
+    },
+
+    startRateTicker() {
+        clearInterval(this.rateTicker);
         const tick = () => {
-            const left = Math.ceil((this.wikidataHoldUntil - Date.now()) / 1000);
-            const held = left > 0;
-            this.ui.seriesFind.disabled = held;
-            this.ui.seriesCleanup.disabled = held;
-            if (held) {
-                this.ui.seriesStatus.textContent = `Wikidata is limiting requests. Try again in ${left} second${left === 1 ? '' : 's'}.`;
+            const now = Date.now();
+            const active = Object.entries(this.rateHolds || {})
+                .filter(([, until]) => until > now)
+                .sort((a, b) => b[1] - a[1]);
+
+            // Series buttons are driven off Wikidata specifically.
+            const wikidataHeld = this.wikidataHeld();
+            if (this.ui.seriesFind) {
+                this.ui.seriesFind.disabled = wikidataHeld;
+            }
+            if (this.ui.seriesCleanup) {
+                this.ui.seriesCleanup.disabled = wikidataHeld;
+            }
+
+            if (!active.length) {
+                clearInterval(this.rateTicker);
+                this.rateHolds = {};
+                if (this.ui.rateBanner) {
+                    this.ui.rateBanner.classList.add('hidden');
+                    this.ui.rateBanner.textContent = '';
+                }
+                if (wikidataHeld === false && this.ui.seriesStatus
+                    && /limiting requests/i.test(this.ui.seriesStatus.textContent || '')) {
+                    this.ui.seriesStatus.textContent = 'Wikidata is available again.';
+                }
                 return;
             }
-            clearInterval(this.wikidataHoldTimer);
-            this.ui.seriesStatus.textContent = 'Wikidata is available again.';
+
+            const parts = active.map(([source, until]) => {
+                const left = Math.ceil((until - now) / 1000);
+                return `${source}: retry in ${left}s`;
+            });
+            if (this.ui.rateBanner) {
+                this.ui.rateBanner.textContent =
+                    `Upstream rate limit \u2014 results may be incomplete. ${parts.join(' \u00b7 ')}`;
+                this.ui.rateBanner.classList.remove('hidden');
+            }
+            if (wikidataHeld && this.ui.seriesStatus) {
+                const left = Math.ceil((this.wikidataHoldUntil - now) / 1000);
+                this.ui.seriesStatus.textContent =
+                    `Wikidata is limiting requests. Try again in ${left} second${left === 1 ? '' : 's'}.`;
+            }
         };
         tick();
-        this.wikidataHoldTimer = setInterval(tick, 1000);
+        this.rateTicker = setInterval(tick, 1000);
+    },
+
+    // Kept for the series flow, which disables its own buttons.
+    holdWikidataButtons(seconds) {
+        this.showRateLimit('Wikidata', seconds);
     },
 
     wikidataHeld() {
@@ -1460,7 +1532,7 @@ const App = {
             const response = await fetch(`/api/books/${bookId}/series/lookup?${params}`);
             if (!response.ok) {
                 if (response.status === 429) {
-                    this.holdWikidataButtons(parseInt(response.headers.get('Retry-After'), 10) || 60);
+                    this.noteRateLimit(response, 'Wikidata');
                     return;
                 }
                 if (response.status === 401) {
@@ -1645,7 +1717,7 @@ const App = {
             const response = await fetch(`/api/books/${bookId}/series/cleanup?${params}`);
             if (!response.ok) {
                 if (response.status === 429) {
-                    this.holdWikidataButtons(parseInt(response.headers.get('Retry-After'), 10) || 60);
+                    this.noteRateLimit(response, 'Wikidata');
                     return;
                 }
                 if (response.status === 401) {
@@ -2364,6 +2436,12 @@ const App = {
             : 'Checking what could be filled in...';
         try {
             const response = await fetch(`/api/admin/enrich?apply=${apply}&limit=200`, { method: 'POST' });
+            if (response.status === 429) {
+                const secs = this.noteRateLimit(response, 'Metadata sources');
+                this.ui.reviewEnrichStatus.textContent =
+                    `Metadata sources are rate limiting us. Try again in ${secs}s.`;
+                return;
+            }
             if (!response.ok) {
                 throw new Error(await response.text());
             }
@@ -2392,6 +2470,13 @@ const App = {
 
         try {
             const response = await fetch(`/api/admin/covers/upgrade?apply=${apply}&limit=25`, { method: 'POST' });
+            if (response.status === 429) {
+                const secs = this.noteRateLimit(response, 'Cover art hosts');
+                this.ui.reviewEnrichStatus.textContent =
+                    `Cover sources are rate limiting us. Try again in ${secs}s.`;
+                buttons.forEach((b) => { b.disabled = false; });
+                return;
+            }
             if (!response.ok) {
                 throw new Error(await response.text());
             }
@@ -2400,8 +2485,12 @@ const App = {
             const count = payload.dry_run
                 ? payload.results.filter((r) => !r.rejected).length
                 : payload.applied;
+            (payload.rate_limits || []).forEach((n) => {
+                this.showRateLimit(n.source, n.retry_after_seconds || 60);
+            });
             this.ui.reviewEnrichStatus.textContent =
-                `Covers: ${verb} ${count} of ${payload.examined} examined.`;
+                `Covers: ${verb} ${count} of ${payload.examined} examined.`
+                + (payload.notice ? ` | ${payload.notice}` : '');
             if (!payload.dry_run && payload.applied > 0) {
                 payload.results.filter((r) => r.applied).forEach((r) => {
                     this.coverVersion[r.book_id] = (this.coverVersion[r.book_id] || 0) + 1;
@@ -2440,9 +2529,16 @@ const App = {
         }
         const mode = status.dry_run ? 'preview' : 'filling';
         const notice = status.notice ? ` | ${status.notice}` : '';
+        // A throttled sweep raises the banner, so the user sees why its
+        // numbers are low without reading the log.
+        (status.rate_notices || []).forEach((n) => {
+            this.showRateLimit(n.source, n.retry_after_seconds || 60);
+        });
+        const limited = status.rate_limited ? ` | rate limited ${status.rate_limited}` : '';
         if (status.running) {
             this.ui.reviewEnrichStatus.textContent =
-                `${mode}: ${status.processed}/${status.total} | applied ${status.applied} | review ${status.queued_for_review}${notice}`;
+                `${mode}: ${status.processed}/${status.total} | applied ${status.applied}`
+                + ` | review ${status.queued_for_review}${limited}${notice}`;
             return;
         }
         this.stopEnrichPolling();

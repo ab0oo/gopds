@@ -37,6 +37,16 @@ var (
 	allCapsWordRe = regexp.MustCompile(`[A-Z]{4,}`)
 	initialRe     = regexp.MustCompile(`^[A-Z]\.?$`)
 	whitespaceRe  = regexp.MustCompile(`\s+`)
+	// A single field that is nothing but 2-4 capitals, optionally
+	// period-separated: "J.R.R.", "JRR", "J.N.", "S.A.".
+	initialRunRe = regexp.MustCompile(`^(?:[A-Z]\.?){2,4}$`)
+	// Punctuation left stuck to a name by a careless export: "Piers Anthony.",
+	// "Naomi Novik;", "Norton, Andre;".
+	trailingJunkRe     = regexp.MustCompile(`[\s;:,.]+$`)
+	spaceBeforeCommaRe = regexp.MustCompile(`\s+,`)
+	// Regnal and generational numerals, which look like shouting and like runs
+	// of initials but are neither.
+	romanNumeralRe = regexp.MustCompile(`^(?:I{1,3}|IV|VI{0,3}|IX|XI{0,3}|XI?V|XVI{0,3}|XI?X)$`)
 )
 
 // AuthorResult carries the normalized author plus any review flag raised.
@@ -69,6 +79,12 @@ func Author(raw string) AuthorResult {
 	out := collapseSpace(original)
 	flag := ""
 
+	// Step 0: strip punctuation a careless export left stuck to the name, and
+	// tidy a space before the inversion comma. Without this "Norton, Andre;"
+	// fails the inversion test on the semicolon and survives as its own author,
+	// splitting a 70-book shelf in two.
+	out = tidyNamePunctuation(out)
+
 	// Step 1: invert "Last, First" when it is unambiguously that shape.
 	if inverted, ok := invertCommaName(out); ok {
 		out = inverted
@@ -81,7 +97,21 @@ func Author(raw string) AuthorResult {
 	// becomes "Cindy Gerard" rather than stopping at "CINDY GERARD".
 	out = fixAllCaps(out)
 
-	// Step 3: an all-caps name with no comma may also be reversed
+	// Step 2a: a name typed entirely in lower case. isShouted only catches
+	// the opposite mistake, so "steve higgs" survived as its own author.
+	out = fixAllLower(out)
+
+	// Step 2b: "Mc" names. titleWord knows this rule but only runs on shouted
+	// input, so inverting "Mccaffrey, Anne" produced "Anne Mccaffrey" and gave
+	// the library a second McCaffrey shelf.
+	out = fixMcCapitalization(out)
+
+	// Step 3: one spelling for runs of initials. "J.R.R. Tolkien",
+	// "J. R. R. Tolkien" and "JRR Tolkien" are one author, and leaving them
+	// distinct is what gives a library three Tolkien shelves.
+	out = canonicalizeInitials(out)
+
+	// Step 4: an all-caps name with no comma may also be reversed
 	// ("BROWN SANDRA"), but word order cannot be recovered without a name
 	// database, so flag instead of guessing.
 	if flag == "" && isShouted(original) && !strings.Contains(original, ",") {
@@ -89,6 +119,139 @@ func Author(raw string) AuthorResult {
 	}
 
 	return AuthorResult{Value: out, Flag: flag, Changed: out != original}
+}
+
+// tidyNamePunctuation removes trailing separators and the space before an
+// inversion comma. A trailing period is only removed when it does not belong
+// to an initial: "Piers Anthony." loses it, "Philip K. Dick" and a lone
+// "J. R. R." keep theirs.
+func tidyNamePunctuation(s string) string {
+	s = spaceBeforeCommaRe.ReplaceAllString(s, ",")
+	trimmed := trailingJunkRe.ReplaceAllString(s, "")
+	if trimmed == "" {
+		return s
+	}
+	// A trailing period that belongs to the name stays: an initial ("J. R. R.")
+	// or an abbreviated suffix ("King, Jr.").
+	if strings.HasSuffix(s, ".") {
+		fields := strings.Fields(trimmed)
+		if len(fields) > 0 {
+			last := fields[len(fields)-1]
+			if len([]rune(last)) == 1 {
+				return trimmed + "."
+			}
+			if _, isSuffix := nameSuffixes[strings.ToLower(strings.Trim(last, ".,"))]; isSuffix {
+				return trimmed + "."
+			}
+		}
+	}
+	return trimmed
+}
+
+// canonicalizeInitials rewrites a run of initials to space-separated form with
+// a period after each: "J.R.R." and "JRR" both become "J. R. R.".
+//
+// The library-catalogue convention is chosen over the compact one because it
+// is unambiguous: "JN" could be one initial of a two-letter name, whereas
+// "J. N." cannot.
+func canonicalizeInitials(s string) string {
+	fields := strings.Fields(s)
+	for i, f := range fields {
+		trailingComma := strings.HasSuffix(f, ",")
+		core := strings.TrimSuffix(f, ",")
+		if !initialRunRe.MatchString(core) {
+			// A lone initial written without its period: the "K" in
+			// "Philip K Dick", or each letter of "J R R Tolkien". Only
+			// interior fields qualify -- a trailing single letter is more
+			// likely to be a surname than an initial.
+			if len(core) == 1 && core[0] >= 'A' && core[0] <= 'Z' && i < len(fields)-1 {
+				fields[i] = core + "."
+				if trailingComma {
+					fields[i] += ","
+				}
+			}
+			continue
+		}
+		// Roman-numeral suffixes and honorifics look like initial runs but are
+		// not: "III" must not become "I. I. I.".
+		if _, isSuffix := nameSuffixes[strings.ToLower(strings.ReplaceAll(core, ".", ""))]; isSuffix {
+			continue
+		}
+		if romanNumeralRe.MatchString(strings.ReplaceAll(core, ".", "")) {
+			continue
+		}
+		letters := []string{}
+		for _, r := range core {
+			if r >= 'A' && r <= 'Z' {
+				letters = append(letters, string(r)+".")
+			}
+		}
+		if len(letters) < 2 {
+			continue
+		}
+		out := strings.Join(letters, " ")
+		if trailingComma {
+			out += ","
+		}
+		fields[i] = out
+	}
+	return strings.Join(fields, " ")
+}
+
+// fixAllLower title-cases a name written without any capitals at all.
+//
+// Lowercase particles are preserved where they are interior, so a
+// "ludwig van beethoven" would become "Ludwig van Beethoven" rather than
+// "Ludwig Van Beethoven".
+func fixAllLower(s string) string {
+	if s == "" || s != strings.ToLower(s) {
+		return s
+	}
+	hasLetter := false
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+			hasLetter = true
+			break
+		}
+	}
+	if !hasLetter {
+		return s
+	}
+	fields := strings.Fields(s)
+	for i, w := range fields {
+		if i > 0 && i < len(fields)-1 {
+			if _, isParticle := nameParticles[strings.Trim(w, ".,")]; isParticle {
+				continue
+			}
+		}
+		fields[i] = titleWord(w)
+	}
+	return strings.Join(fields, " ")
+}
+
+// nameParticles stay lower case inside a name.
+var nameParticles = map[string]struct{}{
+	"van": {}, "von": {}, "de": {}, "del": {}, "della": {}, "da": {},
+	"di": {}, "du": {}, "la": {}, "le": {}, "bin": {}, "ibn": {}, "of": {},
+}
+
+// fixMcCapitalization raises the letter after a leading "Mc".
+//
+// Only "Mc" is handled, not "Mac": McCaffrey and McMaster are near-universal,
+// whereas both "MacArthur" and "Macmillan" are correct spellings of real
+// names, so touching "Mac" would corrupt as often as it fixed.
+func fixMcCapitalization(s string) string {
+	fields := strings.Fields(s)
+	for i, w := range fields {
+		if len(w) < 4 || !strings.HasPrefix(w, "Mc") {
+			continue
+		}
+		third := rune(w[2])
+		if third >= 'a' && third <= 'z' {
+			fields[i] = w[:2] + strings.ToUpper(w[2:3]) + w[3:]
+		}
+	}
+	return strings.Join(fields, " ")
 }
 
 func invertCommaName(s string) (string, bool) {
@@ -150,6 +313,9 @@ func fixAllCaps(s string) string {
 		if initialRe.MatchString(w) {
 			continue // keep "C." in "Arthur C. Clarke"
 		}
+		if romanNumeralRe.MatchString(strings.Trim(w, ".,")) {
+			continue // a regnal or generational numeral, not shouting
+		}
 		words[i] = titleWord(w)
 	}
 	return strings.Join(words, " ")
@@ -204,6 +370,9 @@ var (
 	// "(Book 3)", "(#2)" with no series name attached
 	seriesBareNumRe = regexp.MustCompile(`(?i)\s*[\(\[]\s*(?:#|book\s*|vol\.?\s*)\s*(\d+(?:\.\d+)?)\s*[\)\]]\s*$`)
 	hashLikeRe      = regexp.MustCompile(`^[0-9a-f]{16,}$`)
+	// Release furniture that filenames carry and titles should not: a scan
+	// version, a format, or a provenance tag.
+	formatMarkerRe = regexp.MustCompile(`(?i)\s*[\(\[]\s*(?:v\s*\d+(?:\.\d+)?|version\s*\d+(?:\.\d+)?|retail|epub|mobi|azw3?|pdf|lit|rtf|unabridged|proofed|scan(?:ned)?|ocr)\s*[\)\]]`)
 	// "Xanth 03 - Castle Roogna", "Chronicles of Amber #01 - Nine Princes in
 	// Amber", "[Acorna 08] - First Warning". Only a dash separates: after a
 	// colon the number is too often part of the real title ("Liberty 1784: The
@@ -260,6 +429,13 @@ func Title(raw, existingSeries, existingIndex string) TitleResult {
 		if res.SeriesIndex == "" {
 			res.SeriesIndex = idx
 		}
+	}
+
+	// "(v5.0)", "(epub)", "(retail)" are release furniture, not part of the
+	// work's name. Stripped after series parsing so a trailing "(Book 3)" is
+	// still available to it.
+	if stripped := collapseSpace(formatMarkerRe.ReplaceAllString(res.Title, " ")); stripped != "" {
+		res.Title = stripped
 	}
 
 	res.Title = fixAllCaps(res.Title)
@@ -324,4 +500,76 @@ func sanitizeSeriesName(raw string) string {
 		return ""
 	}
 	return name
+}
+
+// titleByAuthorRe and titleDashAuthorRe match the two shapes in which an
+// author's name ends up inside a title: appended after "by", or prefixed
+// before a dash. Both are filename conventions that leaked into metadata.
+var (
+	titleByAuthorRe   = regexp.MustCompile(`(?i)^(.+?)[\s,]+by\s+([^,;]+?)\s*$`)
+	titleDashAuthorRe = regexp.MustCompile(`^(.+?)\s+-\s+(.+)$`)
+)
+
+// StripAuthorFromTitle removes the author's own name from a title.
+//
+// "First by Ali Hazelwood" and "Andre Norton - Shadow Hawk" are both the
+// filename convention leaking into dc:title, and they show up in the UI as
+// exactly the redundancy they are. The author must be known and must actually
+// match the phrase being removed, which is what separates this from guessing:
+// "Tiger by the Tail" keeps its tail because John Ringo is not in it.
+//
+// The title is returned unchanged whenever the rule cannot be applied safely.
+func StripAuthorFromTitle(title, author string) string {
+	t := collapseSpace(title)
+	a := collapseSpace(author)
+	if t == "" || a == "" {
+		return title
+	}
+
+	if m := titleByAuthorRe.FindStringSubmatch(t); m != nil {
+		if rest := strings.TrimSpace(m[1]); rest != "" && phraseIsAuthor(m[2], a) {
+			return rest
+		}
+	}
+	if m := titleDashAuthorRe.FindStringSubmatch(t); m != nil {
+		if rest := strings.TrimSpace(m[2]); rest != "" && phraseIsAuthor(m[1], a) {
+			return rest
+		}
+	}
+	return title
+}
+
+// phraseIsAuthor reports whether phrase names the given author. It demands at
+// least two words and near-total overlap, so a single incidental word cannot
+// trigger a strip.
+func phraseIsAuthor(phrase, author string) bool {
+	pt := nameTokens(phrase)
+	if len(pt) < 2 {
+		return false
+	}
+	at := nameTokens(author)
+	if len(at) == 0 {
+		return false
+	}
+	matched := 0
+	for tok := range pt {
+		if _, ok := at[tok]; ok {
+			matched++
+		}
+	}
+	return float64(matched)/float64(len(pt)) >= 0.75
+}
+
+// nameTokens reduces a name to comparable lowercase word stems, dropping
+// punctuation so "Philip K. Dick" and "philip k dick" agree.
+func nameTokens(s string) map[string]struct{} {
+	out := map[string]struct{}{}
+	for _, w := range strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9')
+	}) {
+		if w != "" {
+			out[w] = struct{}{}
+		}
+	}
+	return out
 }

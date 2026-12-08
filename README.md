@@ -20,8 +20,16 @@ It builds to a single static binary (pure-Go SQLite, no CGO) and ships as a ~21M
   - Book downloads (`/download/{id}`), named `Author - Title.epub` from the book's
     metadata rather than the server's filename
   - Email Book: send a book to a Kindle's Send to Kindle address, when SMTP is configured
+- Upstream rate limits are detected on every source, backed off with escalating
+  waits, and reported to the caller as 429 with `Retry-After` -- never as an
+  empty result. See [Upstream Rate Limits](#upstream-rate-limits).
 - Authenticated admin editing:
-  - Live EPUB metadata edit/write
+  - Live EPUB metadata edit/write, as a full replace (`PUT`) or a partial edit
+    (`PATCH`) that only touches the fields you send
+  - Repeated metadata fields are preserved: co-authors and secondary
+    identifiers survive an edit to the primary one
+  - Every write can be previewed with `"dry_run": true`, and every write
+    reports exactly which fields changed
   - Open Library + Google Books compare/apply workflow
   - Series tagging: look one book up on Wikidata, then write the series name and
     each volume's index to every matching book in the library after review
@@ -32,14 +40,21 @@ It builds to a single static binary (pure-Go SQLite, no CGO) and ships as a ~21M
     you check; co-authors and other contributors are left alone
   - Cover candidate selection and apply, from inside the EPUB or from online sources
   - Optional write selected cover into EPUB (`write_to_epub`)
+  - Stored enrichment proposals, inspectable per book and applicable field by
+    field long after the run that produced them
+  - A machine-readable capability document describing what each endpoint writes
   - Rebuild/rescan controls
 - Cover behavior:
   - Cache cover writes to `data/covers/{id}.jpg` under the working directory
     (`/app/data/covers` in the container), regardless of `DB_PATH`
   - When writing to EPUB, also writes sibling `cover.jpg` next to the EPUB file
   - EPUB cover normalization prefers canonical `cover.jpg`
+  - EPUB rewrites are atomic (temp file plus rename) and keep the original
+    file's permission bits
 - Scanner modes:
   - Incremental rescan (changed/new books only, based on file mod time)
+  - Forced rescan (`?force=true`): re-reads and rescores every book while
+    leaving the cover cache in place
   - Full rebuild (re-read every book + clear cover cache + remove books whose files
     are gone). Book IDs are kept, so review decisions, locks and download links
     survive. A rebuild whose scan finds no books at all removes nothing, so an
@@ -63,6 +78,7 @@ All configuration is via environment variables.
 | `ONLINE_COVER_MIN_WIDTH` | `300` | Online cover candidates narrower than this are discarded. Wikipedia covers use a floor of 200, since fair-use images there are small. |
 | `ONLINE_COVER_MIN_HEIGHT` | `420` | Online cover candidates shorter than this are discarded. Wikipedia covers use a floor of 300. |
 | `ENRICH_RATE_MS` | `1000` | Milliseconds between upstream lookups during background enrichment. |
+| `ENRICH_HTTP_TIMEOUT_MS` | `15000` | How long a single upstream lookup may take before it is abandoned as inconclusive. A timeout is never recorded as "no match". |
 | `GOOGLE_BOOKS_API_KEY` | *(none)* | Optional Google Books API key. Without one, lookups share Google's small anonymous quota. |
 | `SMTP_SERVER` | *(none)* | SMTP server for Email Book. Email Book appears only when `SMTP_SERVER`, `SMTP_PORT`, `SMTP_USER` and `SMTP_PASS` are all set. |
 | `SMTP_PORT` | *(none)* | SMTP port. `465` uses implicit TLS; other ports use STARTTLS when offered. |
@@ -175,6 +191,8 @@ Admin-protected:
 
 - `GET /api/books/{id}/metadata/live`
 - `PUT /api/books/{id}/metadata`
+- `PATCH /api/books/{id}/metadata`
+- `GET /api/books/{id}/proposals`
 - `GET /api/books/{id}/covers/candidates`
 - `GET /api/books/{id}/covers/online`
 - `GET /api/books/{id}/covers/candidates/{key}`
@@ -193,6 +211,10 @@ Admin-protected:
 - `POST /api/admin/enrich/stop`
 - `GET /api/admin/enrich/status`
 - `GET /api/admin/enrich/proposals`
+- `GET /api/admin/proposals`
+- `POST /api/admin/enrich/apply`
+- `GET /api/admin/capabilities`
+- `GET /api/admin/rate-limits`
 - `GET /api/admin/review`
 - `POST /api/admin/review/{id}/resolve`
 - `PUT /api/admin/review/{id}/lock`
@@ -206,16 +228,52 @@ They do not survive a server restart.
 Every scan scores each book 0-100 on metadata completeness (description, cover
 size, author form, category, identifier, series) and records the result in a
 `book_enrichment` table kept separate from `books` and keyed by book ID, which
-stays stable across rescans, rebuilds and library moves.
+stays stable across rescans, rebuilds and library moves. That table also holds
+each book's `attempted_at` stamp, and a third table, `enrich_proposals`, holds
+what upstream lookups have suggested. Both are created and migrated on startup,
+so upgrading in place needs no manual step.
 
 Two cleanup layers build on that score:
 
-**Deterministic normalization** runs on every scan with no network access. It
-canonicalizes `Last, First` author names to `First Last`, repairs ALL-CAPS
-names, and lifts series annotations out of titles into proper series fields,
-both trailing (`Castle Roogna (Xanth #3)`) and leading (`Xanth 03 - Castle
-Roogna`). When an EPUB lists several creators, the first author is used, not
-illustrators or translators. Anything it cannot decide with certainty -- multi-author
+**Deterministic normalization** runs on every scan with no network access. Its
+job is to make one person one shelf, and to keep everything that is not a title
+out of the title field.
+
+*Author names.* `Last, First` becomes `First Last`, and ALL-CAPS and
+all-lowercase names are repaired. Initials are reduced to one form, so `JRR
+Tolkien`, `J.R.R. Tolkien`, `J R R Tolkien` and `J. R. R. Tolkien` resolve to a
+single author shelf instead of four. `Mc` names are capitalized (`mcdonald` to
+`McDonald`) while `Mac` names are deliberately left alone, because `MacArthur`
+is not `McArthur`. Name particles (`van`, `von`, `de`, `della`, `ibn`) keep their
+lowercase form, and roman numerals survive the caps repair, so `Henry VIII` does
+not become `Henry Viii`. The transform is idempotent -- rescanning a library
+does not drift its names further.
+
+*Titles.* Series annotations are lifted into proper series fields, both trailing
+(`Castle Roogna (Xanth #3)`) and leading (`Xanth 03 - Castle Roogna`). The
+author's own name is removed when it was folded into the title, in both
+`<Title> by <Author>` and `<Author> - <Title>` forms -- but only when the
+candidate phrase really is that author (two words or more, and 75% token
+overlap), so a title that legitimately contains a person's name survives intact.
+Release furniture (`(v5.0)`, `(retail)`, `(epub)`) is stripped *after* series
+parsing, never before, or the series index leaves with the version marker. A
+title that turns out to be nothing but furniture is left as it was rather than
+emptied.
+
+Together these handle a title field carrying four separate facts:
+
+```
+Isaac Asimov - R Daneel Olivaw 03 - The Robots of Dawn (v5.0).epub
+```
+
+which yields author `Isaac Asimov`, series `R Daneel Olivaw` #3, and title `The
+Robots of Dawn`.
+
+When a file's own metadata names no author at all, one is derived from an
+`<Author>/<Title>/book.epub` library layout instead of being left blank.
+
+When an EPUB lists several creators, the first author is used, not illustrators
+or translators. Anything normalization cannot decide with certainty -- multi-author
 strings, `writing as` pseudonyms, series text embedded in the author field -- is
 flagged for review rather than rewritten on a guess.
 
@@ -228,13 +286,67 @@ Library and Google Books. It is deliberately conservative:
   the EPUB is treated as more authoritative than a remote guess.
 - **Only exact matches auto-apply.** A match needs an agreeing ISBN or a very
   strong title *and* author agreement. Weaker matches are queued for review.
-- **Database only.** The automated pass does not modify EPUB files.
+- **Database only.** The enrichment pass itself does not modify EPUB files; it
+  records proposals and, with `?apply=true`, the description. Writing the other
+  fields into the files is a separate, explicit step --
+  `POST /api/admin/enrich/apply`.
 - **Locked books are skipped**, so manual edits are never clobbered.
 - Rate-limited to one book per second (`ENRICH_RATE_MS` to adjust).
+- **Open Library is asked first, and the chain stops on an exact match.** The
+  lookups run in order -- Open Library by ISBN, Open Library search, Google
+  Books by ISBN, Google Books search -- and an exact match ends the chain, since
+  no later source can beat `exact`. Google Books is last on purpose: it enforces
+  a hard daily quota and Open Library publishes none, so the limited budget is
+  spent only when the free one came up short.
+- **A refusal is not an absence.** A rate limit, timeout, dropped connection or
+  upstream 5xx is treated as inconclusive: counted in `rate_limited` or
+  `upstream_errors` rather than `no_match`, and **not** stamped as attempted, so
+  the next sweep retries the book instead of writing it off on the strength of an
+  error. Only an upstream that answered and genuinely had nothing is recorded as
+  a miss. Individual lookups time out after 15 s (`ENRICH_HTTP_TIMEOUT_MS`).
 - **Backs off when Google Books runs out of quota.** After a quota response,
   Google Books is skipped until the quota resets (midnight Pacific for the daily
   limit) and lookups continue with Open Library alone. The search and enrichment
   status responses carry a `notice` while this is in effect.
+
+**Proposals are stored, not just reported.** Every suggestion an enrichment run
+produces is written to an `enrich_proposals` table keyed by (book, field), so it
+outlives the run and the process:
+
+- `GET /api/books/{id}/proposals` — one book's pending suggestions, returned
+  alongside what the file currently says, so the gap is visible without a
+  second lookup. `?include_applied=true` includes ones already written.
+- `GET /api/admin/proposals` — everything outstanding library-wide, with
+  `?field=` and `?confidence=` filters and `?limit=`/`?offset=` paging, plus a
+  `pending_by_field` summary.
+- `POST /api/admin/enrich/apply` — writes stored proposals into the EPUB files.
+  Name them explicitly, or filter in bulk:
+
+  ```bash
+  # one book, every pending field
+  curl -X POST .../api/admin/enrich/apply -d '{"apply":[{"book_id":82}]}'
+
+  # one book, chosen fields only
+  curl -X POST .../api/admin/enrich/apply \
+    -d '{"apply":[{"book_id":82,"fields":["subjects","description"]}]}'
+
+  # bulk: the next 100 exact-confidence subject proposals, previewed
+  curl -X POST .../api/admin/enrich/apply \
+    -d '{"field":"subjects","confidence":"exact","limit":100,"dry_run":true}'
+  ```
+
+  It fills gaps only -- a field with a local value is reported as
+  `skipped: already set` rather than overwritten -- and applied proposals are
+  stamped so they leave the pending list. `"dry_run": true` reports what it
+  would write and consumes nothing.
+
+**Sweeps terminate.** Each lookup stamps `book_enrichment.attempted_at`
+whatever the outcome, and the work queue takes `?offset=` as well as `?limit=`.
+Without those, a book that cannot be improved sits at the head of a
+`quality ASC` queue permanently and is re-queried on every pass, spending
+upstream quota on a known failure. `?retry_after_hours=` sets how long an
+attempt suppresses a retry (default one week; `0` disables skipping for a
+deliberate re-sweep).
 
 **Cover selection** picks the best artwork an EPUB actually contains, judged on
 shape and resolution rather than filename order. Book covers are portrait and
@@ -250,9 +362,175 @@ dry-run by default like enrichment, only replaces a cover when the replacement
 is clearly better, and writes to the cover cache rather than to EPUB files.
 
 `GET /api/admin/quality` reports library-wide health; `GET /api/admin/quality/queue`
-returns the worst-scoring books first. The **Metadata Review** button in the web
-UI (admin only) presents the same queue with per-book Edit, Cover, Resolve and
-Lock actions, plus the enrichment and cover-upgrade controls.
+returns the worst-scoring books first (`?limit=`, `?offset=`). The **Metadata
+Review** button in the web UI (admin only) presents the same queue with per-book
+Edit, Cover, Resolve and Lock actions, plus the enrichment and cover-upgrade
+controls.
+
+## Writing Metadata
+
+Two endpoints write a book's metadata into its EPUB.
+
+`PATCH /api/books/{id}/metadata` changes only the fields present in the body.
+Everything absent is read back from the file and preserved:
+
+```bash
+curl -X PATCH .../api/books/82/metadata \
+  -d '{"subjects":["Science Fiction","Adventure"]}'
+```
+
+`PUT /api/books/{id}/metadata` is a **full replace**: a field you omit is
+cleared, and `title` is required. Prefer `PATCH` unless you genuinely hold the
+whole record.
+
+### Repeated fields
+
+An EPUB may carry several `dc:creator` elements (co-authors, illustrators,
+translators) and several `dc:identifier` elements (a publisher ISBN beside the
+reader's UUID). The single-valued `author` and `identifier` fields address the
+**primary** element only and leave the rest alone, so editing a co-authored
+book no longer drops its second author.
+
+To set the whole list, send `authors` or `identifiers` instead:
+
+```bash
+curl -X PATCH .../api/books/82/metadata \
+  -d '{"authors":["Larry Niven","Steven Barnes"]}'
+```
+
+The primary element keeps its attributes (`opf:role`, `opf:file-as`, `id`)
+across either form. `GET /api/books/{id}/metadata/live` and the write responses
+return `authors` and `identifiers` as arrays, so a read-modify-write round trip
+cannot silently flatten them.
+
+### Previewing and verifying
+
+Every write accepts `"dry_run": true`, which resolves the change, reports it and
+touches nothing -- the file is left byte-identical.
+
+Every write response says what moved, so verifying an edit is reading a field
+rather than re-parsing the file:
+
+```json
+{
+  "book_id": 82,
+  "dry_run": false,
+  "changed": {
+    "subjects": { "from": [], "to": ["Science Fiction", "Adventure"] },
+    "category": { "from": "/", "to": "Science Fiction/Adventure" }
+  },
+  "applied_fields": ["subjects"],
+  "unchanged_fields": ["title", "authors", "language", "identifier"],
+  "bytes": { "from": 2501372, "to": 2516176 },
+  "metadata": { "...": "the file's state after the write" }
+}
+```
+
+`PUT /api/books/{id}/cover` reports the same way, with a `cover_size` change
+and a `would_write` list naming its targets under `dry_run`.
+
+### Permissions
+
+EPUB rewrites go to a temp file in the same directory and are renamed into
+place, so a failed write leaves the original untouched. The replacement
+inherits the original's permission bits; without that, a bulk run would leave
+every touched file at the temp file's `0600` and lock out every reader but the
+server. Ownership cannot be restored without privileges the server does not
+have, so the rewritten file is owned by the server's uid -- mount the library
+writable by that uid, and prefer group- or world-readable modes if other
+services read the same files.
+
+### After a metadata write
+
+A metadata write refreshes the book's stored mod time, which means a plain
+incremental rescan will consider the file unchanged and skip it. Category and
+quality are recalculated by the write itself, but to re-derive them across the
+library -- after a bulk run, say -- use `POST /api/admin/rescan?force=true`,
+which re-reads and rescores everything without discarding the cover cache the
+way a rebuild does.
+
+## Upstream Rate Limits
+
+Every upstream here -- Wikidata, Open Library, Google Books, Wikipedia and the
+cover art hosts -- can refuse us for rate reasons, and the response is the same
+each time: stop sending, wait at least as long as they asked, and say so.
+
+This is not cosmetic. A swallowed 429 is indistinguishable from "this book is
+not in the upstream catalogue", so a library-wide pass during a quota blip
+silently writes off however much of the library the limit covered.
+
+**What happens on a 429**
+
+- The source is paused and **no further request is sent** until the pause
+  expires. Services that ban clients for ignoring a 429 are not argued with.
+- A `Retry-After` header always wins. Wikidata's query service answers without
+  one, so its body (`"Please retry in 120 seconds"`) is parsed as well. Google
+  Books' daily quota resumes at midnight Pacific rather than after an interval.
+- Without any hint, the wait **escalates per consecutive strike**: 2, 4, 8, 16
+  then 30 minutes. Strikes decay after an hour of good behaviour, so yesterday's
+  throttling does not penalise today's first lookup.
+
+**How you find out**
+
+- Any endpoint whose lookup was refused answers **429 with `Retry-After` and
+  `X-RateLimit-Source`**, rather than an empty result that reads as "nothing
+  found".
+- `GET /api/admin/rate-limits` lists every paused source with its resume time.
+- The enrichment status, cover upgrade, metadata search and online cover
+  responses all carry `notice` and `rate_limits`.
+- The web UI shows a sticky banner naming each limited source with a live
+  countdown, and disables the Wikidata series buttons while Wikidata is paused.
+
+**What it means for a sweep**
+
+- Enrichment counts rate-limited books in their own `rate_limited` field, kept
+  separate from `no_match`.
+- A rate-limited book is **not** stamped as attempted, so the next sweep retries
+  it rather than excluding it from the retry window for a week.
+- When every metadata source is paused the run stops and says so, instead of
+  marching through the rest of the library to no purpose.
+
+## Automation
+
+`GET /api/admin/capabilities` describes the admin surface in machine-readable
+form: every endpoint with the targets it writes (`epub:metadata`, `epub:cover`,
+`file:cover.jpg`, `cache:data/covers`, `db:books`, ...), whether it supports
+`dry_run`, and whether it is safe to drive in bulk. It also reports the library
+paths, the outstanding proposal counts by field, the configured
+`CATEGORY_SOURCE` and `ENRICH_RATE_MS`, and any upstream currently rate
+limiting us (`rate_limits`).
+
+It exists because the most important distinctions here are not visible from the
+route names. `POST /api/admin/covers/upgrade` writes the **cover cache** and
+never the books; `PUT /api/books/{id}/cover` with `write_to_epub` is what puts
+artwork inside an EPUB. `POST /api/admin/enrich` writes **proposals** and never
+the books; `POST /api/admin/enrich/apply` is what writes them in.
+
+A bulk metadata pass therefore looks like:
+
+```bash
+# 1. discover what writes where
+curl -b cookies .../api/admin/capabilities
+
+# 2. gather proposals, paging and not re-trying recent failures
+curl -b cookies -X POST '.../api/admin/enrich?limit=500&offset=0'
+
+# 3. inspect before writing
+curl -b cookies '.../api/admin/proposals?confidence=exact&limit=50'
+
+# 4. preview, then write
+curl -b cookies -X POST .../api/admin/enrich/apply \
+  -d '{"confidence":"exact","limit":200,"dry_run":true}'
+curl -b cookies -X POST .../api/admin/enrich/apply \
+  -d '{"confidence":"exact","limit":200}'
+
+# 5. re-derive categories and scores across the library
+curl -b cookies -X POST '.../api/admin/rescan?force=true'
+```
+
+Admin endpoints need a session: `POST /api/auth/login` with a JSON
+`{"username","password"}` body returns an `HttpOnly` cookie good for 12 hours.
+Basic auth is not accepted.
 
 ## Email Book (Send to Kindle)
 
