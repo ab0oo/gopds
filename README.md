@@ -23,6 +23,9 @@ It builds to a single static binary (pure-Go SQLite, no CGO) and ships as a ~21M
 - Upstream rate limits are detected on every source, backed off with escalating
   waits, and reported to the caller as 429 with `Retry-After` -- never as an
   empty result. See [Upstream Rate Limits](#upstream-rate-limits).
+- Every EPUB write is checked against the file it replaces and **refused** if it
+  would destroy metadata, so a writer bug cannot quietly degrade a library. See
+  [Refusing a damaging write](#refusing-a-damaging-write).
 - Authenticated admin editing:
   - Live EPUB metadata edit/write, as a full replace (`PUT`) or a partial edit
     (`PATCH`) that only touches the fields you send
@@ -403,6 +406,46 @@ across either form. `GET /api/books/{id}/metadata/live` and the write responses
 return `authors` and `identifiers` as arrays, so a read-modify-write round trip
 cannot silently flatten them.
 
+### Refusing a damaging write
+
+Every EPUB rewrite is compared against the file it is about to replace, and the
+swap is abandoned if the new copy is **worse** than the original. The original
+is left untouched and the call returns an error naming what would have been
+lost:
+
+```
+refusing to write book.epub: package unique-identifier "uuid_id" no longer
+resolves to a dc:identifier
+```
+
+What counts as worse:
+
+- `</metadata>` disappeared, i.e. the OPF was truncated.
+- `<package unique-identifier="X">` no longer resolves to a `<dc:identifier
+  id="X">`. That reference dangling makes the OPF structurally invalid.
+- A `<meta refines="#id">` that previously resolved no longer does -- the usual
+  casualty is an EPUB3 subtitle carried as a second `dc:title`.
+- `dc:title`, `dc:creator` or `dc:identifier` lost an element.
+- One of those elements lost its attributes: `opf:scheme`, `opf:role`,
+  `opf:file-as` or `id`. Stripping `opf:scheme` is what turns a distinguishable
+  ISBN, ASIN and UUID into three anonymous strings.
+
+The contract is deliberately **"no worse than before"** rather than "valid".
+Real libraries are full of books that arrive already broken -- a
+`unique-identifier` pointing at an id that never existed, a `refines` with no
+target -- and refusing to write those would make them permanently uneditable.
+Pre-existing faults are carried forward untouched; only new ones are blocked.
+
+This exists because a writer bug of this kind is silent by construction: the
+rewrite succeeds, the archive is valid, and nothing complains until something
+tries to follow one of those references. A release of this server stripped
+`opf:scheme` and `dc:title` ids from 446 books in a real library before anyone
+noticed, and repairing them took a backup and a day. The check costs one extra
+OPF parse per write.
+
+It guards the cover-writing path as well, and an unreadable rewrite is refused
+outright rather than allowed to replace a readable file.
+
 ### Previewing and verifying
 
 Every write accepts `"dry_run": true`, which resolves the change, reports it and
@@ -531,6 +574,39 @@ curl -b cookies -X POST '.../api/admin/rescan?force=true'
 Admin endpoints need a session: `POST /api/auth/login` with a JSON
 `{"username","password"}` body returns an `HttpOnly` cookie good for 12 hours.
 Basic auth is not accepted.
+
+### Keeping in step with an external importer
+
+GoPDS discovers books by scanning `BOOK_PATH`; nothing hands books to it. If
+something else owns that directory -- Readarr, Chaptarr, Calibre, a sync job --
+then it moves, renames and deletes files underneath a catalogue that has already
+indexed them, and GoPDS only notices on its next scan. An incremental scan keys
+on modification time, so a file that moved without changing can stay stale.
+
+The importers in that family all support a **Webhook** or **Custom Script**
+connection, which can tell GoPDS to re-read the library as soon as something
+changes. Point it at the rescan endpoint on the events that move files --
+on-import, on-rename, on-upgrade, on-file-delete:
+
+```bash
+curl -b cookies -X POST '.../api/admin/rescan'
+```
+
+Two things to know before wiring this up. The rescan is **library-wide**: there
+is no per-path index endpoint yet, so a busy importer can trigger a lot of
+redundant work, and batching the trigger is wiser than firing it per book. And
+a plain rescan will skip a file whose mod time did not change, so a connection
+reacting to a pure *rename* wants `?force=true` to be sure the move is picked
+up.
+
+What a connection on the importer **cannot** do is vet what GoPDS serves.
+GoPDS reads the directory directly, so a validating webhook is a reporting
+tool, not a gate; to gate, the importer has to stage files outside `BOOK_PATH`
+and promote them only once they pass. It also cannot see GoPDS's own writes --
+that is what [Refusing a damaging write](#refusing-a-damaging-write) is for.
+And a validator is better off asking GoPDS about a book than reimplementing
+EPUB parsing: `GET /api/books/{id}/metadata/live` and the quality score already
+exist, and a second parser will drift from the one that matters.
 
 ## Email Book (Send to Kindle)
 
