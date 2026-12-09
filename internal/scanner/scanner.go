@@ -5,6 +5,7 @@ package scanner
 import (
 	"archive/zip"
 	"bytes"
+	"database/sql"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -879,16 +880,7 @@ func (s *Scanner) Start(root string) error {
 	start := time.Now()
 	categorySource := resolveCategorySource()
 
-	stats := struct {
-		Total      int
-		Rescanned  int
-		NoMeta     int
-		NoCover    int
-		Normalized int
-		Flagged    int
-		QualitySum int
-		Relinked   int
-	}{}
+	stats := scanStats{}
 
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -905,105 +897,9 @@ func (s *Scanner) Start(root string) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(strings.ToLower(d.Name()), ".epub") {
 			return nil
 		}
-
-		stats.Total++
 		s.seen[path] = struct{}{}
 		info, _ := d.Info()
-		relPath, _ := database.RelativeLibraryPath(realPath, path)
-
-		if !s.db.NeedsReScan(path, info.ModTime()) {
-			return nil
-		}
-		// A path we have never seen may be a known book whose library is now
-		// mounted elsewhere; reclaim its row rather than starting a new one.
-		if moved, err := s.db.RelinkMovedBookTx(tx, relPath, path); err != nil {
-			log.Printf("❌ Error relinking %s: %v", path, err)
-		} else if moved {
-			stats.Relinked++
-		}
-		stats.Rescanned++
-
-		meta, err := ExtractMetadata(path)
-		if err != nil || meta == nil || meta.Title == "" {
-			stats.NoMeta++
-			log.Printf("⚠  Metadata missing for %s, using filename.", d.Name())
-			// The library is laid out <Author>/<Title>/book.epub, so the
-			// folder names the author more reliably than parsing the filename
-			// does -- and far more usefully than "Unknown Author", which also
-			// left the author's name stranded in the title.
-			creator := authorFromLibraryPath(realPath, path)
-			if creator == "" {
-				creator = "Unknown Author"
-			}
-			meta = &OPF{
-				Title:   strings.TrimSuffix(d.Name(), filepath.Ext(d.Name())),
-				Creator: creator,
-			}
-		}
-
-		// Tier 1: deterministic, offline normalization. Pure string rules --
-		// no network, no guessing. Anything ambiguous is flagged for review
-		// rather than rewritten.
-		authorRes := normalize.Author(meta.Creator)
-		// The author's own name inside its title is a filename convention that
-		// leaked into metadata. It comes off before series parsing, because a
-		// leading author blocks the series prefix from matching at all:
-		// "Jonathan Kellerman - [Alex Delaware 01] - When the Bough Breaks"
-		// yields no series until the author is out of the way.
-		rawTitle := normalize.StripAuthorFromTitle(meta.Title, authorRes.Value)
-		// Calibre and friends record the series in <meta name="calibre:series">.
-		// Prefer that over anything parsed out of the title.
-		titleRes := normalize.Title(rawTitle,
-			metaContentByName(meta, "calibre:series"),
-			metaContentByName(meta, "calibre:series_index"))
-		if rawTitle != meta.Title {
-			titleRes.Changed = true
-		}
-		if authorRes.Changed || titleRes.Changed {
-			stats.Normalized++
-		}
-
-		book := database.Book{
-			Path:        path,
-			Title:       titleRes.Title,
-			Author:      authorRes.Value,
-			Description: meta.Description,
-			Series:      titleRes.Series,
-			SeriesIndex: titleRes.SeriesIndex,
-			ModTime:     info.ModTime(),
-			RelPath:     relPath,
-		}
-		book.Category, book.Subcategory = categoriesFor(categorySource, realPath, path, meta.Subjects)
-
-		id, err := s.db.SaveBookTx(tx, book)
-		if err != nil {
-			log.Printf("❌ Error saving book to DB: %v", err)
-			return nil
-		}
-
-		if err := SaveCover(path, int(id)); err != nil {
-			stats.NoCover++
-		}
-
-		q := ScoreBook(book, int(id), identifierFromOPF(meta),
-			titleRes.Series, titleRes.SeriesIndex, authorRes.Flag, titleRes.Flag)
-		stats.QualitySum += q.Score
-		flags := normalize.FlagsString(q.Flags)
-		if flags != "" {
-			stats.Flagged++
-		}
-		if err := s.db.SaveEnrichmentTx(tx, database.Enrichment{
-			BookID:      int(id),
-			Quality:     q.Score,
-			ReviewFlags: flags,
-			MetaSource:  "epub",
-			CoverSource: "epub",
-			LastChecked: time.Now().UTC(),
-		}); err != nil {
-			log.Printf("⚠  Error saving enrichment for book %d: %v", id, err)
-		}
-
-		return nil
+		return s.indexBookTx(tx, realPath, path, info, categorySource, &stats, false)
 	})
 	if err != nil {
 		return err
@@ -2202,4 +2098,394 @@ func assertNoRewriteRegression(originalPath, rewrittenPath string) error {
 		return fmt.Errorf("refusing to write %s: %w", filepath.Base(originalPath), err)
 	}
 	return nil
+}
+
+// scanStats accumulates what an indexing pass did.
+type scanStats struct {
+	Total      int
+	Rescanned  int
+	NoMeta     int
+	NoCover    int
+	Normalized int
+	Flagged    int
+	QualitySum int
+	Relinked   int
+}
+
+// indexBookTx derives and stores one book's row from the EPUB at path.
+//
+// It is shared by the library walk and the targeted single-path index so that
+// both produce byte-identical rows; a second copy of this logic would drift
+// from the one that scans the library, and the drift would be invisible until
+// a book indexed by one route disagreed with the same book indexed by the
+// other.
+//
+// force skips the modification-time check, which is what a caller that already
+// knows the file changed -- an importer webhook, say -- needs: a rename leaves
+// the mtime untouched, so the incremental check would decide there is nothing
+// to do.
+func (s *Scanner) indexBookTx(tx *sql.Tx, realPath, path string, info fs.FileInfo, categorySource string, stats *scanStats, force bool) error {
+	if info == nil {
+		return fmt.Errorf("no file info for %s", path)
+	}
+	stats.Total++
+	relPath, _ := database.RelativeLibraryPath(realPath, path)
+
+	if !force && !s.db.NeedsReScan(path, info.ModTime()) {
+		return nil
+	}
+	// A path we have never seen may be a known book whose library is now
+	// mounted elsewhere; reclaim its row rather than starting a new one.
+	if moved, err := s.db.RelinkMovedBookTx(tx, relPath, path); err != nil {
+		log.Printf("❌ Error relinking %s: %v", path, err)
+	} else if moved {
+		stats.Relinked++
+	}
+	stats.Rescanned++
+
+	meta, err := ExtractMetadata(path)
+	if err != nil || meta == nil || meta.Title == "" {
+		stats.NoMeta++
+		log.Printf("⚠  Metadata missing for %s, using filename.", filepath.Base(path))
+		// The library is laid out <Author>/<Title>/book.epub, so the
+		// folder names the author more reliably than parsing the filename
+		// does -- and far more usefully than "Unknown Author", which also
+		// left the author's name stranded in the title.
+		creator := authorFromLibraryPath(realPath, path)
+		if creator == "" {
+			creator = "Unknown Author"
+		}
+		meta = &OPF{
+			Title:   strings.TrimSuffix(filepath.Base(path), filepath.Ext(filepath.Base(path))),
+			Creator: creator,
+		}
+	}
+
+	// Tier 1: deterministic, offline normalization. Pure string rules --
+	// no network, no guessing. Anything ambiguous is flagged for review
+	// rather than rewritten.
+	authorRes := normalize.Author(meta.Creator)
+	// The author's own name inside its title is a filename convention that
+	// leaked into metadata. It comes off before series parsing, because a
+	// leading author blocks the series prefix from matching at all:
+	// "Jonathan Kellerman - [Alex Delaware 01] - When the Bough Breaks"
+	// yields no series until the author is out of the way.
+	rawTitle := normalize.StripAuthorFromTitle(meta.Title, authorRes.Value)
+	// Calibre and friends record the series in <meta name="calibre:series">.
+	// Prefer that over anything parsed out of the title.
+	titleRes := normalize.Title(rawTitle,
+		metaContentByName(meta, "calibre:series"),
+		metaContentByName(meta, "calibre:series_index"))
+	if rawTitle != meta.Title {
+		titleRes.Changed = true
+	}
+	if authorRes.Changed || titleRes.Changed {
+		stats.Normalized++
+	}
+
+	book := database.Book{
+		Path:        path,
+		Title:       titleRes.Title,
+		Author:      authorRes.Value,
+		Description: meta.Description,
+		Series:      titleRes.Series,
+		SeriesIndex: titleRes.SeriesIndex,
+		ModTime:     info.ModTime(),
+		RelPath:     relPath,
+	}
+	book.Category, book.Subcategory = categoriesFor(categorySource, realPath, path, meta.Subjects)
+
+	id, err := s.db.SaveBookTx(tx, book)
+	if err != nil {
+		log.Printf("❌ Error saving book to DB: %v", err)
+		return nil
+	}
+
+	if err := SaveCover(path, int(id)); err != nil {
+		stats.NoCover++
+	}
+
+	q := ScoreBook(book, int(id), identifierFromOPF(meta),
+		titleRes.Series, titleRes.SeriesIndex, authorRes.Flag, titleRes.Flag)
+	stats.QualitySum += q.Score
+	flags := normalize.FlagsString(q.Flags)
+	if flags != "" {
+		stats.Flagged++
+	}
+	if err := s.db.SaveEnrichmentTx(tx, database.Enrichment{
+		BookID:      int(id),
+		Quality:     q.Score,
+		ReviewFlags: flags,
+		MetaSource:  "epub",
+		CoverSource: "epub",
+		LastChecked: time.Now().UTC(),
+	}); err != nil {
+		log.Printf("⚠  Error saving enrichment for book %d: %v", id, err)
+	}
+
+	return nil
+}
+
+// Actions reported by IndexPaths.
+const (
+	ActionIndexed   = "indexed"
+	ActionUnchanged = "unchanged"
+	ActionRemoved   = "removed"
+	ActionRelinked  = "relinked"
+	ActionNotFound  = "not_found"
+	ActionError     = "error"
+)
+
+// IndexOutcome reports what happened to one requested path.
+type IndexOutcome struct {
+	Path     string `json:"path"`
+	Resolved string `json:"resolved,omitempty"`
+	Action   string `json:"action"`
+	BookID   int    `json:"book_id,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
+// MaxIndexPaths bounds a single targeted request. A webhook that has gone wrong
+// should be rejected, not allowed to drive the whole catalogue one path at a
+// time.
+const MaxIndexPaths = 500
+
+// IndexPaths indexes specific books instead of walking the library.
+//
+// Order matters and is deliberate. Present files are indexed FIRST, then
+// missing ones are removed. A rename arrives as a delete of the old path plus
+// an import of the new one, and the two can land in either order or in the same
+// request: indexing first lets the relink-by-relative-path logic reclaim the
+// existing row, so the book keeps its id. Removing first would strand that row,
+// the book would be re-added under a fresh id, and everything keyed to the old
+// id -- review state, locks, download links -- would be silently cut loose.
+//
+// Paths may come from another application with a different mount point, so each
+// one is resolved against this library: on disk for files that exist, and
+// against the stored relative path for files that do not.
+func (s *Scanner) IndexPaths(root string, paths []string, force bool) ([]IndexOutcome, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	if len(paths) > MaxIndexPaths {
+		return nil, fmt.Errorf("%d paths requested, limit is %d", len(paths), MaxIndexPaths)
+	}
+	realPath, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, err
+	}
+	categorySource := resolveCategorySource()
+
+	type pending struct {
+		requested string
+		resolved  string
+		info      fs.FileInfo
+	}
+	var present []pending
+	var absent []string
+	seen := map[string]struct{}{}
+	for _, raw := range paths {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if _, dup := seen[raw]; dup {
+			continue
+		}
+		seen[raw] = struct{}{}
+		if resolved, info, ok := resolveExistingUnderRoot(realPath, raw); ok {
+			present = append(present, pending{requested: raw, resolved: resolved, info: info})
+			continue
+		}
+		absent = append(absent, raw)
+	}
+
+	outcomes := make([]IndexOutcome, 0, len(present)+len(absent))
+
+	// Resolve the vanished paths FIRST, but only to identify their rows -- not
+	// to delete them. A rename arrives as a delete of the old path plus an
+	// import of the new one, and the row behind the old path is the one the new
+	// file should inherit.
+	type missingRow struct {
+		requested  string
+		id         int
+		storedPath string
+		consumed   bool
+	}
+	var missing []*missingRow
+	for _, raw := range absent {
+		id, storedPath, found, err := s.findByAnySuffix(realPath, raw)
+		switch {
+		case err != nil:
+			outcomes = append(outcomes, IndexOutcome{Path: raw, Action: ActionError, Error: err.Error()})
+		case !found:
+			outcomes = append(outcomes, IndexOutcome{Path: raw, Action: ActionNotFound})
+		default:
+			// A row whose file is in fact still there means the path we were
+			// handed simply did not resolve. Never read that as a deletion.
+			if _, statErr := os.Stat(storedPath); statErr == nil {
+				outcomes = append(outcomes, IndexOutcome{
+					Path: raw, Resolved: storedPath, Action: ActionUnchanged, BookID: id,
+				})
+				continue
+			}
+			missing = append(missing, &missingRow{requested: raw, id: id, storedPath: storedPath})
+		}
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	stats := scanStats{}
+
+	for _, p := range present {
+		relPath, _ := database.RelativeLibraryPath(realPath, p.resolved)
+
+		// If nothing is stored under this relative path, the file may be a
+		// rename of one we were just told vanished. Pair them by folder: an
+		// importer renames a book inside its own directory, and matching on the
+		// directory keeps the pairing from reaching across authors.
+		if relPath != "" {
+			if _, exists, err := s.db.BookIDByRelPathTx(tx, relPath); err == nil && !exists {
+				for _, m := range missing {
+					if m.consumed || filepath.Dir(m.storedPath) != filepath.Dir(p.resolved) {
+						continue
+					}
+					if err := s.db.RelinkRenamedBookTx(tx, m.id, p.resolved, relPath); err != nil {
+						log.Printf("❌ Error relinking renamed book %d: %v", m.id, err)
+						break
+					}
+					m.consumed = true
+					stats.Relinked++
+					outcomes = append(outcomes, IndexOutcome{
+						Path: m.requested, Resolved: p.resolved, Action: ActionRelinked, BookID: m.id,
+					})
+					break
+				}
+			}
+		}
+
+		before := stats.Rescanned
+		if err := s.indexBookTx(tx, realPath, p.resolved, p.info, categorySource, &stats, force); err != nil {
+			outcomes = append(outcomes, IndexOutcome{
+				Path: p.requested, Resolved: p.resolved, Action: ActionError, Error: err.Error(),
+			})
+			continue
+		}
+		action := ActionUnchanged
+		if stats.Rescanned > before {
+			action = ActionIndexed
+		}
+		id, _, _ := s.db.BookIDByRelPathTx(tx, relPath)
+		outcomes = append(outcomes, IndexOutcome{
+			Path: p.requested, Resolved: p.resolved, Action: action, BookID: id,
+		})
+	}
+
+	// Anything still missing was a real deletion, not half of a rename.
+	for _, m := range missing {
+		if m.consumed {
+			continue
+		}
+		if err := s.db.DeleteBookTx(tx, m.id); err != nil {
+			outcomes = append(outcomes, IndexOutcome{Path: m.requested, Action: ActionError, Error: err.Error()})
+			continue
+		}
+		outcomes = append(outcomes, IndexOutcome{
+			Path: m.requested, Resolved: m.storedPath, Action: ActionRemoved, BookID: m.id,
+		})
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	committed = true
+	return outcomes, nil
+}
+
+// findByAnySuffix looks a book up by the longest trailing part of an outside
+// path that matches a stored relative path.
+func (s *Scanner) findByAnySuffix(realPath, outside string) (int, string, bool, error) {
+	for _, cand := range pathSuffixes(outside) {
+		id, stored, found, err := s.db.FindBookByRelPath(cand)
+		if err != nil {
+			return 0, "", false, err
+		}
+		if found {
+			return id, stored, true, nil
+		}
+	}
+	return 0, "", false, nil
+}
+
+// resolveExistingUnderRoot maps a path from another application onto a real
+// file in this library.
+//
+// Importers report paths through their own mount point -- /ebooks/... where
+// this server sees /app/books/... -- so the prefix cannot be compared. Rather
+// than requiring the operator to configure the mapping (and to keep it correct
+// forever), the path's trailing components are tried against the library from
+// longest to shortest and the first file that exists wins. Longest-first means
+// the most specific match is taken, so the result does not depend on how deep
+// the two mount points happen to differ.
+func resolveExistingUnderRoot(root, outside string) (string, fs.FileInfo, bool) {
+	// Already one of ours.
+	if under, ok := pathIsUnder(root, outside); ok {
+		if info, err := os.Stat(under); err == nil && !info.IsDir() {
+			return under, info, true
+		}
+	}
+	for _, cand := range pathSuffixes(outside) {
+		full := filepath.Join(root, cand)
+		if under, ok := pathIsUnder(root, full); ok {
+			if info, err := os.Stat(under); err == nil && !info.IsDir() {
+				return under, info, true
+			}
+		}
+	}
+	return "", nil, false
+}
+
+// pathIsUnder cleans a path and confirms it stays inside root, so a caller
+// cannot reach outside the library with "..".
+func pathIsUnder(root, p string) (string, bool) {
+	root = filepath.Clean(root)
+	abs := p
+	if !filepath.IsAbs(abs) {
+		abs = filepath.Join(root, abs)
+	}
+	abs = filepath.Clean(abs)
+	if abs == root {
+		return abs, false
+	}
+	rel, err := filepath.Rel(root, abs)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return abs, true
+}
+
+// pathSuffixes returns the trailing component runs of a path, longest first:
+// "/ebooks/A/B/c.epub" yields "ebooks/A/B/c.epub", "A/B/c.epub", "B/c.epub",
+// "c.epub".
+func pathSuffixes(p string) []string {
+	p = filepath.ToSlash(strings.TrimSpace(p))
+	parts := []string{}
+	for _, seg := range strings.Split(p, "/") {
+		if seg != "" && seg != "." {
+			parts = append(parts, seg)
+		}
+	}
+	out := make([]string, 0, len(parts))
+	for i := range parts {
+		out = append(out, filepath.Join(parts[i:]...))
+	}
+	return out
 }
