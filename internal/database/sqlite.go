@@ -339,6 +339,35 @@ func (db *DB) RelinkMovedBookTx(tx *sql.Tx, relPath, newPath string) (bool, erro
 	return false, nil
 }
 
+// RelinkRenamedBookTx repoints an existing row onto a new path and relative
+// path.
+//
+// RelinkMovedBookTx keys on rel_path, which identifies the same file under a
+// new mount point. A rename changes rel_path itself, so that lookup finds
+// nothing and the book is re-inserted under a fresh id -- cutting loose the
+// review state, lock and download links that key off the old one. This is how a
+// caller that KNOWS two paths are the same book says so.
+func (db *DB) RelinkRenamedBookTx(tx *sql.Tx, id int, newPath, newRelPath string) error {
+	_, err := tx.Exec(`UPDATE books SET path = ?, rel_path = ? WHERE id = ?`, newPath, newRelPath, id)
+	return err
+}
+
+// BookIDByRelPathTx looks a book up by relative path inside a transaction.
+func (db *DB) BookIDByRelPathTx(tx *sql.Tx, relPath string) (int, bool, error) {
+	if strings.TrimSpace(relPath) == "" {
+		return 0, false, nil
+	}
+	var id int
+	err := tx.QueryRow(`SELECT id FROM books WHERE rel_path = ? ORDER BY id LIMIT 1`, relPath).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return id, true, nil
+}
+
 // BackfillRelPathsTx records relative paths for rows saved before rel_path
 // existed, so they can be relinked if the library later moves.
 func (db *DB) BackfillRelPathsTx(tx *sql.Tx, root string) error {
@@ -423,14 +452,69 @@ func (db *DB) PruneMissingBooks(seen map[string]struct{}) (int, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 	for _, id := range gone {
-		if _, err := tx.Exec(`DELETE FROM book_enrichment WHERE book_id = ?`, id); err != nil {
-			return 0, err
-		}
-		if _, err := tx.Exec(`DELETE FROM books WHERE id = ?`, id); err != nil {
+		if err := deleteBookRowsTx(tx, id); err != nil {
 			return 0, err
 		}
 	}
 	return len(gone), tx.Commit()
+}
+
+// deleteBookRowsTx removes a book and everything keyed to its id. Kept in one
+// place because a new table keyed on book_id is easy to add and easy to forget
+// here, and the symptom -- rows orphaned against a book that no longer exists
+// -- is silent.
+func deleteBookRowsTx(tx *sql.Tx, id int) error {
+	for _, stmt := range []string{
+		`DELETE FROM enrich_proposals WHERE book_id = ?`,
+		`DELETE FROM book_enrichment WHERE book_id = ?`,
+		`DELETE FROM books WHERE id = ?`,
+	} {
+		if _, err := tx.Exec(stmt, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// DeleteBookTx removes a book and its dependent rows inside a caller's
+// transaction, so a targeted index can index and delete atomically.
+func (db *DB) DeleteBookTx(tx *sql.Tx, id int) error { return deleteBookRowsTx(tx, id) }
+
+// FindBookByRelPath locates a book by its library-relative path.
+//
+// This is how a deletion is resolved: the file is gone by the time we hear
+// about it, so there is nothing on disk to match and the stored relative path
+// is the only handle left.
+func (db *DB) FindBookByRelPath(relPath string) (int, string, bool, error) {
+	relPath = strings.TrimSpace(relPath)
+	if relPath == "" {
+		return 0, "", false, nil
+	}
+	var id int
+	var path string
+	err := db.conn.QueryRow(
+		`SELECT id, path FROM books WHERE rel_path = ? ORDER BY id LIMIT 1`, relPath,
+	).Scan(&id, &path)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", false, nil
+	}
+	if err != nil {
+		return 0, "", false, err
+	}
+	return id, path, true, nil
+}
+
+// DeleteBookByID removes a single book and its dependent rows.
+func (db *DB) DeleteBookByID(id int) error {
+	tx, err := db.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := deleteBookRowsTx(tx, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // GetAllBooks retrieves every book stored in the database.

@@ -26,6 +26,10 @@ It builds to a single static binary (pure-Go SQLite, no CGO) and ships as a ~21M
 - Every EPUB write is checked against the file it replaces and **refused** if it
   would destroy metadata, so a writer bug cannot quietly degrade a library. See
   [Refusing a damaging write](#refusing-a-damaging-write).
+- Named books can be re-read without walking the library, and an external
+  importer can drive it over a webhook -- including keeping a book's id across a
+  rename. See
+  [Keeping in step with an external importer](#keeping-in-step-with-an-external-importer).
 - Authenticated admin editing:
   - Live EPUB metadata edit/write, as a full replace (`PUT`) or a partial edit
     (`PATCH`) that only touches the fields you send
@@ -82,6 +86,7 @@ All configuration is via environment variables.
 | `ONLINE_COVER_MIN_HEIGHT` | `420` | Online cover candidates shorter than this are discarded. Wikipedia covers use a floor of 300. |
 | `ENRICH_RATE_MS` | `1000` | Milliseconds between upstream lookups during background enrichment. |
 | `ENRICH_HTTP_TIMEOUT_MS` | `15000` | How long a single upstream lookup may take before it is abandoned as inconclusive. A timeout is never recorded as "no match". |
+| `WEBHOOK_TOKEN` | *(none)* | Shared secret for `POST /api/admin/webhook/importer`. While unset, that endpoint refuses every request. |
 | `GOOGLE_BOOKS_API_KEY` | *(none)* | Optional Google Books API key. Without one, lookups share Google's small anonymous quota. |
 | `SMTP_SERVER` | *(none)* | SMTP server for Email Book. Email Book appears only when `SMTP_SERVER`, `SMTP_PORT`, `SMTP_USER` and `SMTP_PASS` are all set. |
 | `SMTP_PORT` | *(none)* | SMTP port. `465` uses implicit TLS; other ports use STARTTLS when offered. |
@@ -583,21 +588,60 @@ then it moves, renames and deletes files underneath a catalogue that has already
 indexed them, and GoPDS only notices on its next scan. An incremental scan keys
 on modification time, so a file that moved without changing can stay stale.
 
-The importers in that family all support a **Webhook** or **Custom Script**
-connection, which can tell GoPDS to re-read the library as soon as something
-changes. Point it at the rescan endpoint on the events that move files --
-on-import, on-rename, on-upgrade, on-file-delete:
+`POST /api/admin/index` re-reads named books instead of the whole library:
 
 ```bash
-curl -b cookies -X POST '.../api/admin/rescan'
+curl -b cookies -X POST .../api/admin/index \
+  -d '{"paths":["Larry Niven/Ringworld/Ringworld.epub"]}'
 ```
 
-Two things to know before wiring this up. The rescan is **library-wide**: there
-is no per-path index endpoint yet, so a busy importer can trigger a lot of
-redundant work, and batching the trigger is wiser than firing it per book. And
-a plain rescan will skip a file whose mod time did not change, so a connection
-reacting to a pure *rename* wants `?force=true` to be sure the move is picked
-up.
+It **forces** by default, because the usual reason to name a path is that it
+moved, and a rename leaves the modification time untouched. At most 500 paths
+per call. The response reports each path as `indexed`, `unchanged`, `relinked`,
+`removed`, `not_found` or `error`.
+
+Three behaviours are worth knowing:
+
+- **Paths from another application resolve automatically.** An importer reports
+  `/ebooks/Author/Title/book.epub` where this server sees
+  `/app/books/Author/Title/book.epub`. Rather than making you configure the
+  mapping, the trailing components are matched against the library
+  longest-first. Nothing outside `BOOK_PATH` can be reached.
+- **A path whose file is gone removes its row.** A path that simply fails to
+  resolve returns `not_found` and changes nothing -- an unrecognised path is
+  never read as a deletion.
+- **A rename keeps the book's id.** Report the old and new paths together and
+  the existing row is repointed rather than replaced. This matters: review
+  state, locks and download links all key off the book id. Note a plain
+  library scan does *not* manage this -- it relinks by relative path, which a
+  rename changes -- so a renaming importer is exactly the case worth wiring up.
+
+### Webhook from an importer
+
+`POST /api/admin/webhook/importer` accepts a **Webhook** connection directly, so
+no glue script is needed. Set `WEBHOOK_TOKEN` and pass it as `X-Webhook-Token`
+or `?token=`; while that variable is unset the endpoint refuses everything,
+since an unauthenticated endpoint that mutates the catalogue is not something to
+leave open. It is token-authenticated rather than session-based because a
+webhook cannot log in.
+
+Enable it on the events that move files -- on-import, on-upgrade, on-rename,
+on-file-delete -- and it will index what the payload names. The importer's
+**Test** button succeeds, so the connection can be saved, and events that carry
+no file paths (author added, health issues) are accepted quietly rather than
+reported as failures.
+
+Paths are extracted from anywhere in the payload rather than from one fixed
+schema, since the `*arr` family disagrees about where they live
+(`bookFiles[].path`, `renamedBookFiles[].previousPath`, `deletedFiles[].path`)
+and the shape differs per event and per fork. Both `path` and `previousPath` are
+taken, which is what lets a rename be recognised as one.
+
+Both endpoints answer **409** with `Retry-After` while a library scan is
+running. The two contend for SQLite's single writer -- a targeted index arriving
+mid-scan was measured waiting 7 seconds against a 5 second busy timeout -- so
+the collision is refused rather than gambled on. A webhook will fire again on
+the next event; a script should retry.
 
 What a connection on the importer **cannot** do is vet what GoPDS serves.
 GoPDS reads the directory directly, so a validating webhook is a reporting
