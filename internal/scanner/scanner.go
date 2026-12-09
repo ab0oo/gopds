@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -307,6 +308,9 @@ func rewriteEPUBOPF(epubPath string, rewrite func([]byte) ([]byte, error)) (*EPU
 		return nil, err
 	}
 
+	if err := assertNoRewriteRegression(epubPath, tempPath); err != nil {
+		return nil, err
+	}
 	if err := preserveFileMode(epubPath, tempPath); err != nil {
 		return nil, err
 	}
@@ -1551,6 +1555,9 @@ func writeNormalizedCoverToEPUB(epubPath, opfPath string, opf OPF, opfDir string
 	if err := tempFile.Close(); err != nil {
 		return err
 	}
+	if err := assertNoRewriteRegression(epubPath, tempPath); err != nil {
+		return err
+	}
 	if err := preserveFileMode(epubPath, tempPath); err != nil {
 		return err
 	}
@@ -2037,4 +2044,162 @@ func authorFromLibraryPath(root, bookPath string) string {
 		return "" // directly in the root: no author folder to read
 	}
 	return strings.TrimSpace(parts[0])
+}
+
+// opfIntegrity captures the structural facts about an OPF that a rewrite must
+// not degrade. It is deliberately a "no worse than before" model rather than a
+// validity model: plenty of real books arrive already broken -- a <package
+// unique-identifier> pointing at an id that never existed, refines with no
+// target -- and refusing to write those would block legitimate edits. What we
+// refuse is making a file worse than we found it.
+type opfIntegrity struct {
+	metadataClosed  bool
+	uniqueID        string
+	uniqueIDRsolves bool
+	liveRefines     map[string]struct{}
+	counts          map[string]int
+	attributed      map[string]int
+}
+
+// integrityTags are the elements whose loss actually costs the reader
+// something: contributors, identifiers and titles.
+var integrityTags = []string{"title", "creator", "identifier"}
+
+var (
+	opfPackageRe     = regexp.MustCompile(`(?is)<package\b[^>]*>`)
+	opfUniqueIDRe    = regexp.MustCompile(`(?i)unique-identifier="([^"]+)"`)
+	opfRefinesRe     = regexp.MustCompile(`(?i)refines="#([^"]+)"`)
+	opfAnyIDRe       = regexp.MustCompile(`(?i)<[^>]*\bid="([^"]+)"`)
+	opfMetaCloseRe   = regexp.MustCompile(`(?i)</metadata>`)
+	opfAttributedEls = regexp.MustCompile(`(?i)^<[^>]*\s(?:opf:)?(?:scheme|role|file-as|id)=`)
+)
+
+func summariseOPF(doc []byte) opfIntegrity {
+	s := opfIntegrity{
+		metadataClosed: opfMetaCloseRe.Match(doc),
+		liveRefines:    map[string]struct{}{},
+		counts:         map[string]int{},
+		attributed:     map[string]int{},
+	}
+
+	ids := map[string]struct{}{}
+	for _, m := range opfAnyIDRe.FindAllSubmatch(doc, -1) {
+		ids[string(m[1])] = struct{}{}
+	}
+
+	if pkg := opfPackageRe.Find(doc); pkg != nil {
+		if m := opfUniqueIDRe.FindSubmatch(pkg); m != nil {
+			s.uniqueID = string(m[1])
+			// The reference must point at a dc:identifier specifically; an
+			// unrelated element carrying the same id does not make the package
+			// valid.
+			idRe := regexp.MustCompile(`(?is)<(?:dc:)?identifier[^>]*\bid="` + regexp.QuoteMeta(s.uniqueID) + `"`)
+			s.uniqueIDRsolves = idRe.Match(doc)
+		}
+	}
+
+	// Only refines that resolved are recorded: one that already dangled is
+	// pre-existing damage, not ours to answer for.
+	for _, m := range opfRefinesRe.FindAllSubmatch(doc, -1) {
+		ref := string(m[1])
+		if _, ok := ids[ref]; ok {
+			s.liveRefines[ref] = struct{}{}
+		}
+	}
+
+	for _, tag := range integrityTags {
+		re := regexp.MustCompile(fmt.Sprintf(`(?is)<(?:dc:)?%s\b[^>]*>.*?</(?:dc:)?%s>`,
+			regexp.QuoteMeta(tag), regexp.QuoteMeta(tag)))
+		for _, el := range re.FindAll(doc, -1) {
+			s.counts[tag]++
+			if opfAttributedEls.Match(el) {
+				s.attributed[tag]++
+			}
+		}
+	}
+	return s
+}
+
+// regressionAgainst reports what the rewrite destroyed, or nil if the document
+// is no worse than before.
+func (after opfIntegrity) regressionAgainst(before opfIntegrity) error {
+	if before.metadataClosed && !after.metadataClosed {
+		return fmt.Errorf("</metadata> was lost: the OPF is truncated")
+	}
+	if before.uniqueIDRsolves && !after.uniqueIDRsolves {
+		return fmt.Errorf("package unique-identifier %q no longer resolves to a dc:identifier", before.uniqueID)
+	}
+	var broken []string
+	for ref := range before.liveRefines {
+		if _, ok := after.liveRefines[ref]; !ok {
+			broken = append(broken, ref)
+		}
+	}
+	if len(broken) > 0 {
+		sort.Strings(broken)
+		return fmt.Errorf("meta refines no longer resolve: %s", strings.Join(broken, ", "))
+	}
+	for _, tag := range integrityTags {
+		if after.counts[tag] < before.counts[tag] {
+			return fmt.Errorf("dc:%s count dropped from %d to %d", tag, before.counts[tag], after.counts[tag])
+		}
+		if after.attributed[tag] < before.attributed[tag] {
+			return fmt.Errorf("dc:%s elements carrying attributes dropped from %d to %d (opf:scheme, opf:role, file-as or id was stripped)",
+				tag, before.attributed[tag], after.attributed[tag])
+		}
+	}
+	return nil
+}
+
+// readOPFFromEPUB pulls the package document out of an EPUB on disk.
+func readOPFFromEPUB(epubPath string) ([]byte, error) {
+	reader, err := zip.OpenReader(epubPath)
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+	opfPath, err := findOPFPath(reader.File)
+	if err != nil {
+		return nil, err
+	}
+	if opfPath == "" {
+		return nil, fmt.Errorf("opf package document not found")
+	}
+	for _, f := range reader.File {
+		if f.Name == opfPath {
+			rc, err := f.Open()
+			if err != nil {
+				return nil, err
+			}
+			defer rc.Close()
+			return io.ReadAll(rc)
+		}
+	}
+	return nil, fmt.Errorf("opf package document %q missing from archive", opfPath)
+}
+
+// assertNoRewriteRegression compares the rewritten EPUB against the original
+// it is about to replace and refuses the swap if metadata was destroyed.
+//
+// This exists because a writer bug is silent by nature: the rewrite succeeds,
+// the file is valid zip, and the loss only surfaces later when something tries
+// to read an identifier scheme or follow a refines reference. A release of this
+// server stripped opf:scheme and dc:title ids from 446 books in a real library
+// before anyone noticed. The cost of this check is one extra OPF parse per
+// write; the cost of not having it was a day of repair work.
+func assertNoRewriteRegression(originalPath, rewrittenPath string) error {
+	beforeDoc, err := readOPFFromEPUB(originalPath)
+	if err != nil {
+		// An unreadable original means there is no baseline to protect, and
+		// refusing the write would strand the file forever.
+		return nil
+	}
+	afterDoc, err := readOPFFromEPUB(rewrittenPath)
+	if err != nil {
+		return fmt.Errorf("rewritten EPUB is unreadable, refusing to replace the original: %w", err)
+	}
+	if err := summariseOPF(afterDoc).regressionAgainst(summariseOPF(beforeDoc)); err != nil {
+		return fmt.Errorf("refusing to write %s: %w", filepath.Base(originalPath), err)
+	}
+	return nil
 }

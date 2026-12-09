@@ -602,3 +602,188 @@ func TestSetSingleTagKeepsEPUB3Subtitle(t *testing.T) {
 		}
 	}
 }
+
+// buildEPUBWithOPF writes a minimal EPUB whose package document is `opf`.
+func buildEPUBWithOPF(t *testing.T, dir, name, opf string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	for n, body := range map[string]string{
+		"mimetype":               "application/epub+zip",
+		"META-INF/container.xml": `<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>`,
+		"content.opf":            opf,
+	} {
+		w, err := zw.Create(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+const richOPF = `<package version="3.0" unique-identifier="uuid_id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+<dc:title id="maintitle">Wherever You Are</dc:title>
+<dc:title id="subtitle">Book Two</dc:title>
+<meta refines="#maintitle" property="title-type">main</meta>
+<meta refines="#subtitle" property="title-type">subtitle</meta>
+<dc:creator opf:role="aut" opf:file-as="Niven, Larry">Larry Niven</dc:creator>
+<dc:creator opf:role="aut">Steven Barnes</dc:creator>
+<dc:identifier opf:scheme="ISBN">9781950165766</dc:identifier>
+<dc:identifier id="uuid_id" opf:scheme="uuid">88b2c5f6-7dc5-4bc5-830a-15877c250ccc</dc:identifier>
+</metadata><manifest/></package>`
+
+// Each case is a way the writer has actually damaged a book. The guard must
+// refuse the swap and leave the original in place.
+func TestAssertNoRewriteRegressionRefusesRealDamage(t *testing.T) {
+	cases := []struct {
+		name    string
+		damaged string
+		want    string
+	}{
+		{
+			name: "opf:scheme stripped from identifiers",
+			damaged: strings.ReplaceAll(richOPF,
+				`<dc:identifier opf:scheme="ISBN">9781950165766</dc:identifier>`,
+				`<dc:identifier>9781950165766</dc:identifier>`),
+			want: "carrying attributes dropped",
+		},
+		{
+			name: "unique-identifier target lost its id",
+			damaged: strings.ReplaceAll(richOPF,
+				`<dc:identifier id="uuid_id" opf:scheme="uuid">`,
+				`<dc:identifier opf:scheme="uuid">`),
+			want: "no longer resolves",
+		},
+		{
+			name: "EPUB3 subtitle deleted, dangling the refines",
+			damaged: strings.ReplaceAll(richOPF,
+				`<dc:title id="subtitle">Book Two</dc:title>`, ``),
+			want: "refines no longer resolve",
+		},
+		{
+			name: "co-author dropped",
+			damaged: strings.ReplaceAll(richOPF,
+				`<dc:creator opf:role="aut">Steven Barnes</dc:creator>`, ``),
+			want: "dc:creator count dropped",
+		},
+		{
+			name:    "OPF truncated past </metadata>",
+			damaged: richOPF[:strings.Index(richOPF, "</metadata>")],
+			want:    "truncated",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			orig := buildEPUBWithOPF(t, dir, "orig.epub", richOPF)
+			bad := buildEPUBWithOPF(t, dir, "bad.epub", c.damaged)
+			err := assertNoRewriteRegression(orig, bad)
+			if err == nil {
+				t.Fatalf("guard allowed the write; expected it to refuse (%s)", c.want)
+			}
+			if !strings.Contains(err.Error(), c.want) {
+				t.Errorf("error does not explain the damage.\ngot:  %v\nwant substring: %q", err, c.want)
+			}
+		})
+	}
+}
+
+// It must not block legitimate edits, or it is worse than useless.
+func TestAssertNoRewriteRegressionAllowsGoodWrites(t *testing.T) {
+	cases := []struct{ name, after string }{
+		{"identical", richOPF},
+		{"subject added", strings.Replace(richOPF, "</metadata>",
+			"<dc:subject>Science Fiction</dc:subject></metadata>", 1)},
+		{"title text changed, id kept", strings.Replace(richOPF,
+			`<dc:title id="maintitle">Wherever You Are</dc:title>`,
+			`<dc:title id="maintitle">Wherever You Are, Revised</dc:title>`, 1)},
+		{"identifier added", strings.Replace(richOPF, "</metadata>",
+			`<dc:identifier opf:scheme="ASIN">B07YK8GNDT</dc:identifier></metadata>`, 1)},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			orig := buildEPUBWithOPF(t, dir, "orig.epub", richOPF)
+			good := buildEPUBWithOPF(t, dir, "good.epub", c.after)
+			if err := assertNoRewriteRegression(orig, good); err != nil {
+				t.Errorf("guard blocked a legitimate write: %v", err)
+			}
+		})
+	}
+}
+
+// A book that arrives already broken must still be editable: the contract is
+// "no worse than before", not "valid".
+func TestAssertNoRewriteRegressionToleratesPreExistingDamage(t *testing.T) {
+	const alreadyBroken = `<package version="3.0" unique-identifier="bookid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:title>Past Tense</dc:title>
+<meta refines="#nothing" property="title-type">main</meta>
+<dc:identifier id="other">urn:uuid:abc</dc:identifier>
+</metadata><manifest/></package>`
+	dir := t.TempDir()
+	orig := buildEPUBWithOPF(t, dir, "orig.epub", alreadyBroken)
+	// same pre-existing faults, plus a legitimately added subject
+	after := strings.Replace(alreadyBroken, "</metadata>",
+		"<dc:subject>Thriller</dc:subject></metadata>", 1)
+	good := buildEPUBWithOPF(t, dir, "good.epub", after)
+	if err := assertNoRewriteRegression(orig, good); err != nil {
+		t.Errorf("guard refused an edit to an already-broken book: %v", err)
+	}
+}
+
+// If the rewrite produced something unreadable, the original must survive.
+func TestAssertNoRewriteRegressionRefusesUnreadableRewrite(t *testing.T) {
+	dir := t.TempDir()
+	orig := buildEPUBWithOPF(t, dir, "orig.epub", richOPF)
+	junk := filepath.Join(dir, "junk.epub")
+	if err := os.WriteFile(junk, []byte("not a zip at all"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := assertNoRewriteRegression(orig, junk); err == nil {
+		t.Error("guard allowed an unreadable rewrite to replace a good file")
+	}
+}
+
+// The invariant the guard exists to enforce: a metadata write either lands
+// cleanly or leaves the original file exactly as it was. It must never leave a
+// degraded file behind. Run this against a buggy writer and it fails unless the
+// guard refuses the swap.
+func TestUpdateEPUBMetadataNeverLeavesADegradedFile(t *testing.T) {
+	dir := t.TempDir()
+	path := buildEPUBWithOPF(t, dir, "book.epub", richOPF)
+	before := summariseOPF([]byte(richOPF))
+
+	_, err := UpdateEPUBMetadata(path, MetadataUpdate{
+		Title:       "Wherever You Are",
+		Creators:    []string{"Larry Niven", "Steven Barnes"},
+		Identifiers: []string{"9781950165766", "88b2c5f6-7dc5-4bc5-830a-15877c250ccc"},
+		Subjects:    []string{"Science Fiction"},
+	})
+
+	doc, rerr := readOPFFromEPUB(path)
+	if rerr != nil {
+		t.Fatalf("file is unreadable after the write attempt: %v", rerr)
+	}
+	after := summariseOPF(doc)
+
+	if reg := after.regressionAgainst(before); reg != nil {
+		t.Fatalf("file on disk was degraded (write err=%v): %v", err, reg)
+	}
+	if err != nil {
+		// Refused is an acceptable outcome; silent damage is not.
+		t.Logf("write was refused, original intact: %v", err)
+	}
+}
