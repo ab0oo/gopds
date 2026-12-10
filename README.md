@@ -78,6 +78,12 @@ Before release, the repair was run on copies of 500 affected books from a real l
 - Every change matched what the check had planned.
 - Everything else was identical to the original.
 - A second pass found nothing to do.
+- EPUBCheck, run on every one of those books before and after:
+  - `PKG-005` fell from 483 to 0.
+  - Missing-file errors (`RSC-001`, `RSC-007`) fell from 346 to 244; what remains is unrelated
+    damage from the books' own publishers or converters.
+  - 53 books came out fully valid, against none before.
+  - No book gained an error.
 
 ### Before you repair
 
