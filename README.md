@@ -83,8 +83,12 @@ Before release, the repair was run on copies of 500 affected books from a real l
 
 - **Back up your library.** The repair is careful, but these are your files, and after this
   you have every reason to want a copy.
-- The repair waits for a running library scan to finish, and runs one book at a time. GoPDS
-  needs write access to the book files, the same access it needs to edit metadata.
+- The repair runs one book at a time. Each book is written to a temporary file and swapped in
+  whole, so a reader never sees a half-written book.
+  - It won't start while a rescan or rebuild you started is running.
+  - Repaired books aren't re-indexed afterwards: nothing gopds stores about them changes, and
+    their review state is kept.
+  - GoPDS needs write access to the book files, the same access it needs to edit metadata.
 - Without the web UI:
   - `GET /api/admin/repair` returns what the check found.
   - `POST /api/admin/repair/check` runs the check again.

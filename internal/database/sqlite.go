@@ -251,6 +251,15 @@ func (db *DB) SaveBookTx(tx *sql.Tx, b Book) (int64, error) {
 	return id, nil
 }
 
+// AdvanceBookModTime records a book's new file time after an in-place write
+// that changed nothing gopds indexes (the EPUB damage repair), so the next
+// scan does not re-read it. A re-read would re-score the book and replace
+// its review flags, dropping a held proposal's needs_review marker.
+func (db *DB) AdvanceBookModTime(id int, modTime time.Time) error {
+	_, err := db.conn.Exec(`UPDATE books SET mod_time = ? WHERE id = ?`, modTime, id)
+	return err
+}
+
 func (db *DB) UpdateBookMetadata(id int, title, author, description string, modTime time.Time) error {
 	query := `
 	UPDATE books

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ab0oo/gopds/internal/database"
 )
 
 // writeEPUB writes a minimal EPUB whose mimetype entry carries mimeExtra.
@@ -96,7 +98,17 @@ func TestRepairCheckReportsWithoutWriting(t *testing.T) {
 func TestRepairApplyRepairsOnConfirm(t *testing.T) {
 	damaged, clean := repairLibrary(t)
 	cleanBefore, _ := os.ReadFile(clean)
-	s := &Server{}
+	db, err := database.New(filepath.Join(t.TempDir(), "gopds.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, _ := os.Stat(damaged)
+	if _, err := db.SaveBook(database.Book{Path: damaged, RelPath: "A/Damaged.epub", Title: "T", ModTime: info.ModTime()}); err != nil {
+		t.Fatal(err)
+	}
+	// Make sure the repair's write lands on a later file time.
+	time.Sleep(20 * time.Millisecond)
+	s := &Server{db: db}
 	s.runRepairCheck()
 
 	rec := httptest.NewRecorder()
@@ -116,6 +128,11 @@ func TestRepairApplyRepairsOnConfirm(t *testing.T) {
 		t.Error("mimetype still carries the extra field")
 	}
 	r.Close()
+	// The repair changed nothing gopds indexes, so the next scan must not
+	// re-read (and re-score) the book.
+	if info, _ := os.Stat(damaged); db.NeedsReScan(damaged, info.ModTime()) {
+		t.Error("a repaired book would be re-indexed by the next scan")
+	}
 	if cleanAfter, _ := os.ReadFile(clean); !bytes.Equal(cleanBefore, cleanAfter) {
 		t.Error("a clean book was rewritten")
 	}

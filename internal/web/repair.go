@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -208,6 +209,9 @@ func (s *Server) runRepair(paths []string) {
 		// EPUBs.
 		s.dbWriteMu.Lock()
 		got, err := scanner.RepairEPUB(full)
+		if err == nil && got.Needed() {
+			s.recordRepairedModTime(rel, full)
+		}
 		after, perr := scanner.PlanEPUBRepair(full)
 		s.dbWriteMu.Unlock()
 
@@ -239,4 +243,23 @@ func (s *Server) runRepair(paths []string) {
 	st := rs.st
 	rs.mu.Unlock()
 	log.Printf("[repair] finished: %d repaired, %d failed, %d still needing repair", st.Repaired, st.Failed, st.Needing)
+}
+
+// recordRepairedModTime advances the stored file time of a repaired book, so
+// the next scan leaves it alone: the repair changed nothing gopds indexes.
+func (s *Server) recordRepairedModTime(rel, full string) {
+	if s.db == nil {
+		return
+	}
+	info, err := os.Stat(full)
+	if err != nil {
+		return
+	}
+	id, _, ok, err := s.db.FindBookByRelPath(rel)
+	if err != nil || !ok {
+		return
+	}
+	if err := s.db.AdvanceBookModTime(id, info.ModTime()); err != nil {
+		log.Printf("[repair] %s: could not record the new file time: %v", rel, err)
+	}
 }
