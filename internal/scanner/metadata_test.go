@@ -893,3 +893,52 @@ func TestRewritesCopyUntouchedEntriesVerbatim(t *testing.T) {
 		})
 	}
 }
+
+// Some EPUBs store directory entries deflated, with a two-byte empty body.
+// Copying those raw is refused by the zip writer; a rewrite must still work.
+func TestRewriteSurvivesDeflatedDirectoryEntries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "d.epub")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	w, _ := zw.CreateHeader(&zip.FileHeader{Name: "mimetype", Method: zip.Store})
+	_, _ = w.Write([]byte("application/epub+zip"))
+	// CreateRaw lets the test write the deflated empty body real files carry.
+	for _, dir := range []string{"META-INF/", "text/"} {
+		dw, err := zw.CreateRaw(&zip.FileHeader{Name: dir, Method: zip.Deflate, CompressedSize64: 2, CRC32: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = dw // the writer refuses data for a directory; the header is what matters
+	}
+	for name, body := range map[string]string{
+		"META-INF/container.xml": `<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`,
+		"content.opf":            `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="u"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>T</dc:title><dc:creator>A</dc:creator><dc:identifier id="u">x</dc:identifier></metadata><manifest><item id="t" href="text/t.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="t"/></spine></package>`,
+		"text/t.xhtml":           `<html><body/></html>`,
+	} {
+		ew, _ := zw.Create(name)
+		_, _ = ew.Write([]byte(body))
+	}
+	_ = zw.Close()
+	_ = f.Close()
+
+	if _, err := UpdateEPUBMetadata(path, MetadataUpdate{Title: "T", Creator: "A", Identifier: "x", Description: "d"}); err != nil {
+		t.Fatalf("rewrite failed: %v", err)
+	}
+	r, err := zip.OpenReader(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	dirs := 0
+	for _, e := range r.File {
+		if strings.HasSuffix(e.Name, "/") {
+			dirs++
+		}
+	}
+	if dirs != 2 {
+		t.Errorf("%d directory entries after rewrite, want 2", dirs)
+	}
+}

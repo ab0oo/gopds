@@ -237,7 +237,17 @@ func rewriteOPFSeries(opfContent []byte, series, seriesIndex string) ([]byte, er
 // the EPUB container rules (epubcheck PKG-005: the mimetype file must have
 // no extra field), which strict readers enforce. It also needlessly
 // recompresses every file in the book.
+//
+// Directory entries are the exception. Some EPUBs store them deflated, with a
+// two-byte empty stream as their body, and the writer refuses raw data for a
+// name ending in "/" ("zip: write to directory"). A directory has no content
+// to preserve, so its header alone is re-created.
 func copyEntryVerbatim(w *zip.Writer, f *zip.File) error {
+	if strings.HasSuffix(f.Name, "/") {
+		h := f.FileHeader
+		_, err := w.CreateHeader(&h)
+		return err
+	}
 	return w.Copy(f)
 }
 
