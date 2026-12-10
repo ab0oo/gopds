@@ -890,6 +890,13 @@ func TestRewritesCopyUntouchedEntriesVerbatim(t *testing.T) {
 					t.Errorf("%s was not copied verbatim", n)
 				}
 			}
+			// Re-created entries keep their own header too: no timestamp
+			// extra field appears that the original did not have.
+			for n, e := range after {
+				if b, ok := before[n]; ok && e.extra != b.extra {
+					t.Errorf("%s header gained an extra field (%x)", n, e.extra)
+				}
+			}
 		})
 	}
 }

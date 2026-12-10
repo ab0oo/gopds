@@ -100,7 +100,7 @@ func ReplaceCoverImageInPlace(epubPath string, imageBytes []byte) (string, error
 			}
 			continue
 		}
-		h := f.FileHeader
+		h := reusedHeader(f)
 		dst, err := writer.CreateHeader(&h)
 		if err != nil {
 			_ = writer.Close()

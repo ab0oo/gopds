@@ -244,11 +244,24 @@ func rewriteOPFSeries(opfContent []byte, series, seriesIndex string) ([]byte, er
 // to preserve, so its header alone is re-created.
 func copyEntryVerbatim(w *zip.Writer, f *zip.File) error {
 	if strings.HasSuffix(f.Name, "/") {
-		h := f.FileHeader
+		h := reusedHeader(f)
 		_, err := w.CreateHeader(&h)
 		return err
 	}
 	return w.Copy(f)
+}
+
+// reusedHeader returns a copy of f's header for an entry being re-created.
+//
+// Its Modified field is cleared on purpose. The reader fills Modified from the
+// entry's timestamp, and CreateHeader turns a non-zero Modified into a new
+// extended-timestamp extra field. With it zeroed, CreateHeader writes the
+// original MS-DOS date and time fields unchanged, and the extra fields are the
+// entry's own -- so a re-created header matches the original.
+func reusedHeader(f *zip.File) zip.FileHeader {
+	h := f.FileHeader
+	h.Modified = time.Time{}
+	return h
 }
 
 // rewriteEPUBOPF rebuilds the EPUB with its OPF document passed through
@@ -311,7 +324,7 @@ func rewriteEPUBOPF(epubPath string, rewrite func([]byte) ([]byte, error)) (*EPU
 			return nil, err
 		}
 
-		h := f.FileHeader
+		h := reusedHeader(f)
 		dst, err := writer.CreateHeader(&h)
 		if err != nil {
 			_ = writer.Close()
@@ -1398,7 +1411,7 @@ func writeNormalizedCoverToEPUB(epubPath, opfPath string, opf OPF, opfDir string
 		normalized := normalizeZipPath(f.Name)
 
 		if normalized == normalizeZipPath(opfPath) {
-			h := f.FileHeader
+			h := reusedHeader(f)
 			dst, err := writer.CreateHeader(&h)
 			if err != nil {
 				_ = writer.Close()
@@ -1413,7 +1426,7 @@ func writeNormalizedCoverToEPUB(epubPath, opfPath string, opf OPF, opfDir string
 		}
 
 		if normalized == canonicalCoverPath {
-			h := f.FileHeader
+			h := reusedHeader(f)
 			dst, err := writer.CreateHeader(&h)
 			if err != nil {
 				_ = writer.Close()
