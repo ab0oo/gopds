@@ -121,7 +121,7 @@ func ReplaceCoverImageInPlace(epubPath string, imageBytes []byte) (string, error
 		return "", err
 	}
 
-	if err := assertNoRewriteRegression(epubPath, tempPath); err != nil {
+	if err := assertNoRewriteRegression(epubPath, tempPath, nil); err != nil {
 		return "", err
 	}
 	if err := preserveFileMode(epubPath, tempPath); err != nil {
@@ -322,7 +322,7 @@ func AddCoverImage(epubPath string, imageBytes []byte) error {
 	if err := tempFile.Close(); err != nil {
 		return err
 	}
-	if err := assertNoRewriteRegression(epubPath, tempPath); err != nil {
+	if err := assertNoRewriteRegression(epubPath, tempPath, nil); err != nil {
 		return err
 	}
 	if err := preserveFileMode(epubPath, tempPath); err != nil {

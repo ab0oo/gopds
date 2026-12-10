@@ -135,7 +135,7 @@ func RepairEPUB(epubPath string) (EPUBRepair, error) {
 	if err := tempFile.Close(); err != nil {
 		return plan, err
 	}
-	if err := assertNoRewriteRegression(epubPath, tempPath); err != nil {
+	if err := assertNoRewriteRegression(epubPath, tempPath, nil); err != nil {
 		return plan, err
 	}
 	if err := preserveFileMode(epubPath, tempPath); err != nil {

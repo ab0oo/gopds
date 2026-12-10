@@ -690,7 +690,7 @@ func TestAssertNoRewriteRegressionRefusesRealDamage(t *testing.T) {
 			dir := t.TempDir()
 			orig := buildEPUBWithOPF(t, dir, "orig.epub", richOPF)
 			bad := buildEPUBWithOPF(t, dir, "bad.epub", c.damaged)
-			err := assertNoRewriteRegression(orig, bad)
+			err := assertNoRewriteRegression(orig, bad, nil)
 			if err == nil {
 				t.Fatalf("guard allowed the write; expected it to refuse (%s)", c.want)
 			}
@@ -710,11 +710,11 @@ func TestAssertNoRewriteRegressionRefusesMalformedXML(t *testing.T) {
 	bad := strings.Replace(good, `<item id="a" href="a.jpg" media-type="image/jpeg">`, "", 1)
 	before := buildEPUBWithOPF(t, dir, "before.epub", good)
 	after := buildEPUBWithOPF(t, dir, "after.epub", bad)
-	if err := assertNoRewriteRegression(before, after); err == nil || !strings.Contains(err.Error(), "well-formed") {
+	if err := assertNoRewriteRegression(before, after, nil); err == nil || !strings.Contains(err.Error(), "well-formed") {
 		t.Fatalf("err = %v, want a well-formedness refusal", err)
 	}
 	// An original that was already malformed is no baseline to hold to.
-	if err := assertNoRewriteRegression(after, after); err != nil {
+	if err := assertNoRewriteRegression(after, after, nil); err != nil {
 		t.Errorf("pre-existing malformation refused: %v", err)
 	}
 }
@@ -735,7 +735,7 @@ func TestAssertNoRewriteRegressionAllowsGoodWrites(t *testing.T) {
 			dir := t.TempDir()
 			orig := buildEPUBWithOPF(t, dir, "orig.epub", richOPF)
 			good := buildEPUBWithOPF(t, dir, "good.epub", c.after)
-			if err := assertNoRewriteRegression(orig, good); err != nil {
+			if err := assertNoRewriteRegression(orig, good, nil); err != nil {
 				t.Errorf("guard blocked a legitimate write: %v", err)
 			}
 		})
@@ -756,7 +756,7 @@ func TestAssertNoRewriteRegressionToleratesPreExistingDamage(t *testing.T) {
 	after := strings.Replace(alreadyBroken, "</metadata>",
 		"<dc:subject>Thriller</dc:subject></metadata>", 1)
 	good := buildEPUBWithOPF(t, dir, "good.epub", after)
-	if err := assertNoRewriteRegression(orig, good); err != nil {
+	if err := assertNoRewriteRegression(orig, good, nil); err != nil {
 		t.Errorf("guard refused an edit to an already-broken book: %v", err)
 	}
 }
@@ -769,7 +769,7 @@ func TestAssertNoRewriteRegressionRefusesUnreadableRewrite(t *testing.T) {
 	if err := os.WriteFile(junk, []byte("not a zip at all"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := assertNoRewriteRegression(orig, junk); err == nil {
+	if err := assertNoRewriteRegression(orig, junk, nil); err == nil {
 		t.Error("guard allowed an unreadable rewrite to replace a good file")
 	}
 }
@@ -796,7 +796,7 @@ func TestUpdateEPUBMetadataNeverLeavesADegradedFile(t *testing.T) {
 	}
 	after := summariseOPF(doc)
 
-	if reg := after.regressionAgainst(before); reg != nil {
+	if reg := after.regressionAgainst(before, nil); reg != nil {
 		t.Fatalf("file on disk was degraded (write err=%v): %v", err, reg)
 	}
 	if err != nil {
@@ -964,5 +964,99 @@ func TestRewriteSurvivesDeflatedDirectoryEntries(t *testing.T) {
 	}
 	if dirs != 2 {
 		t.Errorf("%d directory entries after rewrite, want 2", dirs)
+	}
+}
+
+// Each case below is damage found on a real 3,825-book library AFTER the guard
+// shipped, because the guard only looked at title, creator and identifier.
+// Field names are the point of these tests: a guard scoped to the fields a bug
+// was already found in cannot catch the next one.
+func TestGuardCoversEveryFieldAWriteCanTouch(t *testing.T) {
+	const rich = `<package version="3.0" unique-identifier="uuid_id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+<dc:title>Ride Proud, Rebel!</dc:title>
+<dc:creator opf:role="aut">Andre Norton</dc:creator>
+<dc:identifier id="uuid_id" opf:scheme="uuid">abc-123</dc:identifier>
+<dc:language>ar-SA</dc:language>
+<dc:language>en-US</dc:language>
+<dc:date opf:event="publication">2014-01-30</dc:date>
+<dc:date opf:event="modification">2020-01-01</dc:date>
+<dc:description>A superb Gothic SF novel.</dc:description>
+<dc:description>Until disaster strikes.</dc:description>
+<dc:publisher>Open Road</dc:publisher>
+<dc:subject>Fiction</dc:subject>
+<dc:subject>Westerns</dc:subject>
+<dc:contributor opf:role="edt">An Editor</dc:contributor>
+<dc:rights>All rights reserved</dc:rights>
+</metadata><manifest/></package>`
+
+	cases := []struct{ name, remove, want string }{
+		{"language deleted (left the book tagged ar-SA)", `<dc:language>en-US</dc:language>`, "dc:language"},
+		{"publication date deleted", `<dc:date opf:event="publication">2014-01-30</dc:date>`, "dc:date"},
+		{"description paragraph deleted", `<dc:description>Until disaster strikes.</dc:description>`, "dc:description"},
+		{"subject deleted", `<dc:subject>Westerns</dc:subject>`, "dc:subject"},
+		{"contributor deleted", `<dc:contributor opf:role="edt">An Editor</dc:contributor>`, "dc:contributor"},
+		{"publisher deleted", `<dc:publisher>Open Road</dc:publisher>`, "dc:publisher"},
+		{"rights deleted", `<dc:rights>All rights reserved</dc:rights>`, "dc:rights"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			orig := buildEPUBWithOPF(t, dir, "orig.epub", rich)
+			bad := buildEPUBWithOPF(t, dir, "bad.epub", strings.Replace(rich, c.remove, "", 1))
+			err := assertNoRewriteRegression(orig, bad, nil)
+			if err == nil {
+				t.Fatalf("guard allowed %s to be deleted", c.want)
+			}
+			if !strings.Contains(err.Error(), c.want) {
+				t.Errorf("error should name the field.\ngot:  %v\nwant substring: %q", err, c.want)
+			}
+		})
+	}
+}
+
+// The subtler shape: element count holds, but one element is overwritten with
+// another's text, so a value vanishes while the count looks healthy.
+func TestGuardCatchesAValueLostWithoutACountChange(t *testing.T) {
+	const before = `<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:description>Paragraph one.</dc:description>
+<dc:description>Paragraph two.</dc:description>
+</metadata>`
+	after := `<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:description>Paragraph one.</dc:description>
+<dc:description>Paragraph one.</dc:description>
+</metadata>`
+	dir := t.TempDir()
+	o := buildEPUBWithOPF(t, dir, "o.epub", before)
+	b := buildEPUBWithOPF(t, dir, "b.epub", after)
+	err := assertNoRewriteRegression(o, b, nil)
+	if err == nil {
+		t.Fatal("guard allowed a value to vanish while the count stayed the same")
+	}
+	if !strings.Contains(err.Error(), "Paragraph two") {
+		t.Errorf("error should name the lost value, got: %v", err)
+	}
+}
+
+// And it must still permit the writes the product exists to make.
+func TestGuardStillAllowsIntendedWrites(t *testing.T) {
+	const before = `<metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+<dc:title>ringworld</dc:title>
+<dc:creator opf:role="aut">Niven, Larry</dc:creator>
+<dc:description>Old blurb.</dc:description>
+</metadata>`
+	for _, c := range []struct{ name, after string }{
+		{"title normalized", strings.Replace(before, "<dc:title>ringworld</dc:title>", "<dc:title>Ringworld</dc:title>", 1)},
+		{"author canonicalized", strings.Replace(before, `opf:role="aut">Niven, Larry<`, `opf:role="aut">Larry Niven<`, 1)},
+		{"description enriched", strings.Replace(before, "Old blurb.", "A much better blurb from upstream.", 1)},
+		{"subjects added", strings.Replace(before, "</metadata>", "<dc:subject>SF</dc:subject></metadata>", 1)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			o := buildEPUBWithOPF(t, dir, "o.epub", before)
+			a := buildEPUBWithOPF(t, dir, "a.epub", c.after)
+			if err := assertNoRewriteRegression(o, a, nil); err != nil {
+				t.Errorf("guard blocked an intended write: %v", err)
+			}
+		})
 	}
 }

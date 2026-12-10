@@ -43,7 +43,12 @@ type OPF struct {
 	Description string   `xml:"metadata>description"`
 	Subjects    []string `xml:"metadata>subject"`
 	Identifiers []string `xml:"metadata>identifier"`
-	Meta        []struct {
+	// Languages is every dc:language. More than one distinct value means the
+	// file contradicts itself about its own language, which a single field
+	// cannot express -- and the spec-primary first element is then often the
+	// wrong one.
+	Languages []string `xml:"metadata>language"`
+	Meta      []struct {
 		Name    string `xml:"name,attr"`
 		Content string `xml:"content,attr"`
 	} `xml:"metadata>meta"`
@@ -61,8 +66,11 @@ type EPUBMetadata struct {
 	// Authors is every dc:creator in file order, with Author as the primary.
 	// A caller that round-trips metadata needs the whole list, or writing back
 	// what it read silently drops a book's co-authors.
-	Authors    []string `json:"authors"`
-	Language   string   `json:"language"`
+	Authors  []string `json:"authors"`
+	Language string   `json:"language"`
+	// Languages is every dc:language in file order. More than one distinct
+	// value means the file contradicts itself; Language alone cannot show that.
+	Languages  []string `json:"languages,omitempty"`
 	Identifier string   `json:"identifier"`
 	// Identifiers is every dc:identifier in file order. Identifier is the
 	// preferred one (an ISBN where there is one), not the only one.
@@ -180,10 +188,18 @@ func ExtractLiveMetadata(epubPath string) (*EPUBMetadata, error) {
 	identifier := extractPreferredIdentifier(metaBlock)
 
 	return &EPUBMetadata{
-		Title:       extractFirstTagValue(metaBlock, "title"),
-		Author:      primaryAuthor(metaBlock),
-		Authors:     extractAllTagValues(metaBlock, "creator"),
+		Title:   extractFirstTagValue(metaBlock, "title"),
+		Author:  primaryAuthor(metaBlock),
+		Authors: extractAllTagValues(metaBlock, "creator"),
+		// Language is the first element, which is what the EPUB spec calls
+		// primary. Languages carries all of them, because a stock Calibre
+		// template leaves a stray dc:language behind and the spec-correct
+		// reading of such a file is wrong: four books in one real library read
+		// as ar-SA while also declaring en-US. Guessing which is right from
+		// metadata alone is not possible, so both are exposed and the
+		// disagreement is flagged for review rather than silently resolved.
 		Language:    extractFirstTagValue(metaBlock, "language"),
+		Languages:   extractAllTagValues(metaBlock, "language"),
 		Identifier:  identifier,
 		Identifiers: extractAllTagValues(metaBlock, "identifier"),
 		Publisher:   extractFirstTagValue(metaBlock, "publisher"),
@@ -196,9 +212,33 @@ func ExtractLiveMetadata(epubPath string) (*EPUBMetadata, error) {
 }
 
 func UpdateEPUBMetadata(epubPath string, update MetadataUpdate) (*EPUBMetadata, error) {
-	return rewriteEPUBOPF(epubPath, func(opf []byte) ([]byte, error) {
+	return rewriteEPUBOPFAllowingClears(epubPath, update.clearedTags(), func(opf []byte) ([]byte, error) {
 		return rewriteOPFMetadata(opf, update)
 	})
+}
+
+// clearedTags lists the single-valued fields this update empties.
+//
+// The guard refuses any element loss, which is right for a bug and wrong for an
+// instruction: PUT is documented as a full replace, so a field left out is
+// meant to be cleared. Deliberate clears are named here so the guard can tell
+// "the caller asked for this" from "the writer dropped it". Nothing else is
+// exempt -- a field being written to a NEW value must still keep its other
+// elements.
+func (u MetadataUpdate) clearedTags() map[string]bool {
+	cleared := map[string]bool{}
+	for tag, v := range map[string]string{
+		"title":       u.Title,
+		"language":    u.Language,
+		"publisher":   u.Publisher,
+		"date":        u.Date,
+		"description": u.Description,
+	} {
+		if strings.TrimSpace(v) == "" {
+			cleared[tag] = true
+		}
+	}
+	return cleared
 }
 
 // UpdateEPUBSeries writes only the series fields, leaving every other piece of
@@ -267,6 +307,12 @@ func reusedHeader(f *zip.File) zip.FileHeader {
 // rewriteEPUBOPF rebuilds the EPUB with its OPF document passed through
 // rewrite, replacing the original atomically.
 func rewriteEPUBOPF(epubPath string, rewrite func([]byte) ([]byte, error)) (*EPUBMetadata, error) {
+	return rewriteEPUBOPFAllowingClears(epubPath, nil, rewrite)
+}
+
+// rewriteEPUBOPFAllowingClears rewrites the package document, refusing the swap
+// if any element was lost except in a field the caller deliberately emptied.
+func rewriteEPUBOPFAllowingClears(epubPath string, cleared map[string]bool, rewrite func([]byte) ([]byte, error)) (*EPUBMetadata, error) {
 	reader, err := zip.OpenReader(epubPath)
 	if err != nil {
 		return nil, err
@@ -343,7 +389,7 @@ func rewriteEPUBOPF(epubPath string, rewrite func([]byte) ([]byte, error)) (*EPU
 		return nil, err
 	}
 
-	if err := assertNoRewriteRegression(epubPath, tempPath); err != nil {
+	if err := assertNoRewriteRegression(epubPath, tempPath, cleared); err != nil {
 		return nil, err
 	}
 	if err := preserveFileMode(epubPath, tempPath); err != nil {
@@ -1612,7 +1658,7 @@ func metaContentByName(opf *OPF, name string) string {
 // call this, so a book scored during a scan and a book rescored after manual
 // edits are judged by exactly the same rules.
 func ScoreBook(book database.Book, bookID int, identifier, series, seriesIndex,
-	authorFlag, titleFlag string) normalize.QualityResult {
+	authorFlag, titleFlag string, languages []string) normalize.QualityResult {
 	cw, ch := normalize.CoverDimensions(coverCachePath(bookID))
 	return normalize.Score(normalize.QualityInput{
 		Title:       book.Title,
@@ -1627,6 +1673,7 @@ func ScoreBook(book database.Book, bookID int, identifier, series, seriesIndex,
 		CoverHeight: ch,
 		AuthorFlag:  authorFlag,
 		TitleFlag:   titleFlag,
+		Languages:   languages,
 	})
 }
 
@@ -1641,7 +1688,9 @@ func RescoreBook(book database.Book, epubPath string) normalize.QualityResult {
 	authorFlag := ""
 	titleFlag := ""
 
+	var languages []string
 	if live, err := ExtractLiveMetadata(epubPath); err == nil && live != nil {
+		languages = live.Languages
 		identifier = ISBNFromString(live.Identifier)
 		series = live.Series
 		seriesIndex = live.SeriesIndex
@@ -1654,7 +1703,7 @@ func RescoreBook(book database.Book, epubPath string) normalize.QualityResult {
 		seriesIndex = titleRes.SeriesIndex
 	}
 
-	return ScoreBook(book, book.ID, identifier, series, seriesIndex, authorFlag, titleFlag)
+	return ScoreBook(book, book.ID, identifier, series, seriesIndex, authorFlag, titleFlag, languages)
 }
 
 // authorFromLibraryPath returns the author implied by the library layout,
@@ -1689,11 +1738,29 @@ type opfIntegrity struct {
 	liveRefines     map[string]struct{}
 	counts          map[string]int
 	attributed      map[string]int
+	// values holds each element's text so a rewrite that keeps the count but
+	// loses a value is still caught -- an element overwritten from another's
+	// text duplicates one value and silently drops another.
+	values map[string][]string
 }
 
-// integrityTags are the elements whose loss actually costs the reader
-// something: contributors, identifiers and titles.
-var integrityTags = []string{"title", "creator", "identifier"}
+// integrityTags are the elements a write must not quietly destroy.
+//
+// This was once {title, creator, identifier} -- the three fields a bug had
+// already been found in. Choosing it that way was the mistake: a guard scoped
+// to known damage cannot catch the next bug by construction, and it did not. A
+// release shipped with that guard and still deleted dc:date from 56 books,
+// dc:language from 12 (leaving seven English novels tagged ar-SA) and
+// paragraphs of dc:description from three, because none of those fields were
+// looked at.
+//
+// So it is the whole Dublin Core set now, not a shortlist. A field a write can
+// reach is a field the guard checks.
+var integrityTags = []string{
+	"title", "creator", "contributor", "identifier", "description", "language",
+	"date", "publisher", "subject", "rights", "source", "type", "format",
+	"relation", "coverage",
+}
 
 var (
 	opfPackageRe     = regexp.MustCompile(`(?is)<package\b[^>]*>`)
@@ -1711,6 +1778,7 @@ func summariseOPF(doc []byte) opfIntegrity {
 		liveRefines:    map[string]struct{}{},
 		counts:         map[string]int{},
 		attributed:     map[string]int{},
+		values:         map[string][]string{},
 	}
 
 	ids := map[string]struct{}{}
@@ -1746,6 +1814,9 @@ func summariseOPF(doc []byte) opfIntegrity {
 			if opfAttributedEls.Match(el) {
 				s.attributed[tag]++
 			}
+			if v := cleanXMLValue(string(stripTags(el))); v != "" {
+				s.values[tag] = append(s.values[tag], v)
+			}
 		}
 	}
 	return s
@@ -1753,7 +1824,7 @@ func summariseOPF(doc []byte) opfIntegrity {
 
 // regressionAgainst reports what the rewrite destroyed, or nil if the document
 // is no worse than before.
-func (after opfIntegrity) regressionAgainst(before opfIntegrity) error {
+func (after opfIntegrity) regressionAgainst(before opfIntegrity, cleared map[string]bool) error {
 	if before.metadataClosed && !after.metadataClosed {
 		return fmt.Errorf("</metadata> was lost: the OPF is truncated")
 	}
@@ -1771,12 +1842,30 @@ func (after opfIntegrity) regressionAgainst(before opfIntegrity) error {
 		return fmt.Errorf("meta refines no longer resolve: %s", strings.Join(broken, ", "))
 	}
 	for _, tag := range integrityTags {
+		if cleared[tag] {
+			// The caller asked for this field to be emptied.
+			continue
+		}
 		if after.counts[tag] < before.counts[tag] {
 			return fmt.Errorf("dc:%s count dropped from %d to %d", tag, before.counts[tag], after.counts[tag])
 		}
 		if after.attributed[tag] < before.attributed[tag] {
 			return fmt.Errorf("dc:%s elements carrying attributes dropped from %d to %d (opf:scheme, opf:role, file-as or id was stripped)",
 				tag, before.attributed[tag], after.attributed[tag])
+		}
+		// A rewrite legitimately changes an element's text -- normalizing a
+		// title, canonicalizing an author, replacing a blurb -- so a value
+		// disappearing is not in itself damage. What is damage is DISTINCT
+		// values collapsing while the element count holds: that means one
+		// element was overwritten from another's text, duplicating one value
+		// and losing another.
+		if after.counts[tag] == before.counts[tag] {
+			if d := distinct(after.values[tag]); d < distinct(before.values[tag]) {
+				if gone := firstMissing(before.values[tag], after.values[tag]); gone != "" {
+					return fmt.Errorf("dc:%s collapsed to %d distinct value(s) and no longer contains %q",
+						tag, d, truncateForError(gone))
+				}
+			}
 		}
 	}
 	// Last, so a more specific diagnosis above wins.
@@ -1822,7 +1911,7 @@ func readOPFFromEPUB(epubPath string) ([]byte, error) {
 // server stripped opf:scheme and dc:title ids from 446 books in a real library
 // before anyone noticed. The cost of this check is one extra OPF parse per
 // write; the cost of not having it was a day of repair work.
-func assertNoRewriteRegression(originalPath, rewrittenPath string) error {
+func assertNoRewriteRegression(originalPath, rewrittenPath string, cleared map[string]bool) error {
 	beforeDoc, err := readOPFFromEPUB(originalPath)
 	if err != nil {
 		// An unreadable original means there is no baseline to protect, and
@@ -1833,7 +1922,7 @@ func assertNoRewriteRegression(originalPath, rewrittenPath string) error {
 	if err != nil {
 		return fmt.Errorf("rewritten EPUB is unreadable, refusing to replace the original: %w", err)
 	}
-	if err := summariseOPF(afterDoc).regressionAgainst(summariseOPF(beforeDoc)); err != nil {
+	if err := summariseOPF(afterDoc).regressionAgainst(summariseOPF(beforeDoc), cleared); err != nil {
 		return fmt.Errorf("refusing to write %s: %w", filepath.Base(originalPath), err)
 	}
 	return nil
@@ -1945,7 +2034,7 @@ func (s *Scanner) indexBookTx(tx *sql.Tx, realPath, path string, info fs.FileInf
 	}
 
 	q := ScoreBook(book, int(id), identifierFromOPF(meta),
-		titleRes.Series, titleRes.SeriesIndex, authorRes.Flag, titleRes.Flag)
+		titleRes.Series, titleRes.SeriesIndex, authorRes.Flag, titleRes.Flag, meta.Languages)
 	stats.QualitySum += q.Score
 	flags := normalize.FlagsString(q.Flags)
 	if flags != "" {
@@ -2240,4 +2329,46 @@ func wellFormedXML(doc []byte) bool {
 			return err == io.EOF
 		}
 	}
+}
+
+// stripTags removes markup so an element's text can be compared.
+func stripTags(el []byte) []byte {
+	return regexp.MustCompile(`<[^>]+>`).ReplaceAll(el, nil)
+}
+
+// firstMissing returns a value present in before and absent from after.
+//
+// Multiplicity counts: a file holding the same value twice that comes back
+// holding it once has lost an element, even though the value still appears.
+func firstMissing(before, after []string) string {
+	remaining := map[string]int{}
+	for _, v := range after {
+		remaining[v]++
+	}
+	for _, v := range before {
+		if remaining[v] > 0 {
+			remaining[v]--
+			continue
+		}
+		return v
+	}
+	return ""
+}
+
+// truncateForError keeps a description paragraph from filling the log.
+func truncateForError(v string) string {
+	const max = 60
+	if len(v) <= max {
+		return v
+	}
+	return v[:max] + "..."
+}
+
+// distinct counts unique values.
+func distinct(vals []string) int {
+	seen := map[string]struct{}{}
+	for _, v := range vals {
+		seen[v] = struct{}{}
+	}
+	return len(seen)
 }
