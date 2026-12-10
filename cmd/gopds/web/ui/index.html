@@ -13,6 +13,9 @@
          Wikipedia, cover hosts) is rate limiting us, so an empty lookup is
          never mistaken for an empty catalogue. -->
     <div id="rate-limit-banner" class="rate-banner hidden" role="status" aria-live="polite"></div>
+    <!-- Shown to admins while the startup check finds EPUBs that earlier
+         gopds releases damaged. Repairs run only when the admin asks. -->
+    <section id="repair-banner" class="repair-banner hidden" role="alert" aria-live="polite"></section>
     <div class="controls">
         <div class="controls-row">
             <input type="text" id="search" placeholder="Connecting to library...">

@@ -702,6 +702,23 @@ func TestAssertNoRewriteRegressionRefusesRealDamage(t *testing.T) {
 }
 
 // It must not block legitimate edits, or it is worse than useless.
+// A rewrite that leaves the package unparseable is refused, whatever else it
+// kept.
+func TestAssertNoRewriteRegressionRefusesMalformedXML(t *testing.T) {
+	dir := t.TempDir()
+	good := `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="u"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>T</dc:title><dc:identifier id="u">x</dc:identifier></metadata><manifest><item id="a" href="a.jpg" media-type="image/jpeg"></item></manifest><spine/></package>`
+	bad := strings.Replace(good, `<item id="a" href="a.jpg" media-type="image/jpeg">`, "", 1)
+	before := buildEPUBWithOPF(t, dir, "before.epub", good)
+	after := buildEPUBWithOPF(t, dir, "after.epub", bad)
+	if err := assertNoRewriteRegression(before, after); err == nil || !strings.Contains(err.Error(), "well-formed") {
+		t.Fatalf("err = %v, want a well-formedness refusal", err)
+	}
+	// An original that was already malformed is no baseline to hold to.
+	if err := assertNoRewriteRegression(after, after); err != nil {
+		t.Errorf("pre-existing malformation refused: %v", err)
+	}
+}
+
 func TestAssertNoRewriteRegressionAllowsGoodWrites(t *testing.T) {
 	cases := []struct{ name, after string }{
 		{"identical", richOPF},
@@ -785,5 +802,167 @@ func TestUpdateEPUBMetadataNeverLeavesADegradedFile(t *testing.T) {
 	if err != nil {
 		// Refused is an acceptable outcome; silent damage is not.
 		t.Logf("write was refused, original intact: %v", err)
+	}
+}
+
+// writeRealisticEPUB builds an EPUB the way real ones arrive: mimetype first,
+// stored, with an MS-DOS timestamp and no extra field. Reading such an entry
+// back yields a non-zero Modified, which is what used to make a rewrite
+// append an extended-timestamp extra field to it.
+func writeRealisticEPUB(t *testing.T, path string) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	add := func(name string, method uint16, body string) {
+		h := &zip.FileHeader{Name: name, Method: method}
+		h.ModifiedDate, h.ModifiedTime = 0x5a21, 0x6000 //nolint:staticcheck // DOS fields on purpose: no extra field
+		w, err := zw.CreateHeader(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write([]byte(body))
+	}
+	add("mimetype", zip.Store, "application/epub+zip")
+	add("META-INF/container.xml", zip.Deflate, `<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`)
+	add("content.opf", zip.Deflate, `<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="u">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>T</dc:title><dc:creator>A</dc:creator><dc:identifier id="u">x</dc:identifier></metadata>
+<manifest><item id="t" href="t.xhtml" media-type="application/xhtml+xml"/></manifest>
+<spine><itemref idref="t"/></spine>
+</package>`)
+	add("t.xhtml", zip.Deflate, strings.Repeat("<p>text</p>", 200))
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+}
+
+type rawEntry struct {
+	extra  string
+	method uint16
+	data   string
+}
+
+func rawEntries(t *testing.T, path string) (first string, out map[string]rawEntry) {
+	t.Helper()
+	r, err := zip.OpenReader(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	out = map[string]rawEntry{}
+	for i, f := range r.File {
+		if i == 0 {
+			first = f.Name
+		}
+		rc, err := f.OpenRaw()
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(rc)
+		out[f.Name] = rawEntry{extra: string(f.Extra), method: f.Method, data: string(b)}
+	}
+	return first, out
+}
+
+// The EPUB container rules forbid an extra field on mimetype (epubcheck
+// PKG-005), and every entry a write does not mean to change should come out
+// byte-identical -- not decompressed and recompressed.
+func TestRewritesCopyUntouchedEntriesVerbatim(t *testing.T) {
+	for name, write := range map[string]func(string) error{
+		"metadata": func(p string) error {
+			_, err := UpdateEPUBMetadata(p, MetadataUpdate{Title: "T", Creator: "A", Identifier: "x", Description: "added"})
+			return err
+		},
+		"cover": func(p string) error {
+			var buf bytes.Buffer
+			_ = jpeg.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 60, 90)), nil)
+			return WriteCoverBytesToEPUB(p, buf.Bytes())
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "b.epub")
+			writeRealisticEPUB(t, path)
+			_, before := rawEntries(t, path)
+			if err := write(path); err != nil {
+				t.Fatal(err)
+			}
+			first, after := rawEntries(t, path)
+
+			if first != "mimetype" {
+				t.Errorf("first entry is %q, want mimetype", first)
+			}
+			m := after["mimetype"]
+			if m.extra != "" {
+				t.Errorf("mimetype gained an extra field (%x): epubcheck PKG-005", m.extra)
+			}
+			if m.method != zip.Store {
+				t.Errorf("mimetype method %d, want stored", m.method)
+			}
+			for _, n := range []string{"mimetype", "META-INF/container.xml", "t.xhtml"} {
+				if after[n] != before[n] {
+					t.Errorf("%s was not copied verbatim", n)
+				}
+			}
+			// Re-created entries keep their own header too: no timestamp
+			// extra field appears that the original did not have.
+			for n, e := range after {
+				if b, ok := before[n]; ok && e.extra != b.extra {
+					t.Errorf("%s header gained an extra field (%x)", n, e.extra)
+				}
+			}
+		})
+	}
+}
+
+// Some EPUBs store directory entries deflated, with a two-byte empty body.
+// Copying those raw is refused by the zip writer; a rewrite must still work.
+func TestRewriteSurvivesDeflatedDirectoryEntries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "d.epub")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	w, _ := zw.CreateHeader(&zip.FileHeader{Name: "mimetype", Method: zip.Store})
+	_, _ = w.Write([]byte("application/epub+zip"))
+	// CreateRaw lets the test write the deflated empty body real files carry.
+	for _, dir := range []string{"META-INF/", "text/"} {
+		dw, err := zw.CreateRaw(&zip.FileHeader{Name: dir, Method: zip.Deflate, CompressedSize64: 2, CRC32: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = dw // the writer refuses data for a directory; the header is what matters
+	}
+	for name, body := range map[string]string{
+		"META-INF/container.xml": `<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`,
+		"content.opf":            `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="u"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>T</dc:title><dc:creator>A</dc:creator><dc:identifier id="u">x</dc:identifier></metadata><manifest><item id="t" href="text/t.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="t"/></spine></package>`,
+		"text/t.xhtml":           `<html><body/></html>`,
+	} {
+		ew, _ := zw.Create(name)
+		_, _ = ew.Write([]byte(body))
+	}
+	_ = zw.Close()
+	_ = f.Close()
+
+	if _, err := UpdateEPUBMetadata(path, MetadataUpdate{Title: "T", Creator: "A", Identifier: "x", Description: "d"}); err != nil {
+		t.Fatalf("rewrite failed: %v", err)
+	}
+	r, err := zip.OpenReader(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	dirs := 0
+	for _, e := range r.File {
+		if strings.HasSuffix(e.Name, "/") {
+			dirs++
+		}
+	}
+	if dirs != 2 {
+		t.Errorf("%d directory entries after rewrite, want 2", dirs)
 	}
 }

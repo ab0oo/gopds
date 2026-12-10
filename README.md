@@ -3,9 +3,163 @@
 Obligatory screenshot for the reddit trolls:
 <img width="1387" height="1162" alt="image" src="https://github.com/user-attachments/assets/a669e9cd-6161-46a5-955a-a2ab68944b17" />
 
+> [!WARNING]
+> **Earlier releases of GoPDS damaged EPUB files. I'm sorry.**
+>
+> Every release up to and including **v0.1.0** had two bugs in the code that writes EPUBs.
+> If GoPDS ever edited a book's metadata or cover in your library, that book is probably affected.
+> Your text, metadata and covers are still there, and this release fixes both bugs.
+> It can also repair the damage, but only when you tell it to.
+> On startup GoPDS checks your library **without changing anything**, and if it finds damage
+> an admin sees a banner with the details and a **Repair** button.
+> See [Repairing damage from earlier releases](#repairing-damage-from-earlier-releases).
+> Please back up your library before repairing, and consider checking it with
+> [EPUBCheck](#check-your-books-yourself-recommended) before and after.
+
 GoPDS is a lightweight OPDS server for EPUB libraries, with a web UI for live metadata and cover editing.
 
 It builds to a single static binary (pure-Go SQLite, no CGO) and ships as a ~21MB container image.
+
+## Repairing damage from earlier releases
+
+This is the part of the README I least wanted to write. You trusted GoPDS with your
+library, and every release up to and including v0.1.0 changed some of your files in ways it
+never should have. That's on me, not on you, and I'm sorry. Here is exactly what happened
+and what the repair does, so you can decide for yourself.
+
+### What went wrong
+
+1. **A damaged `mimetype` header.**
+   - Any time GoPDS wrote to an EPUB (a metadata edit, applying an enrichment proposal, a
+     cover write, a series update), it re-created every entry in the zip. Go's zip library
+     adds a timestamp field to each entry it creates that way.
+   - On the `mimetype` entry, the EPUB standard forbids any extra field. A book edited five
+     times carries five of them.
+   - Most reading apps don't mind. Strict ones, and EPUBCheck (`PKG-005`), reject the file.
+   - In the maintainer's own library of about 3,800 books, 1,253 were affected.
+2. **A broken cover page.** This came from the web UI's "write cover to EPUB" option, which
+   rebuilt the book around a new `cover.jpg`:
+   - It deleted the book's original cover image, but the book's own cover or title page still
+     pointed at that image. The result was a missing picture (EPUBCheck `RSC-007`), and in some
+     books an image still listed in the contents but no longer present.
+   - It also gave EPUB 2 books an EPUB 3 attribute (`properties="cover-image"`) that EPUB 2
+     does not allow.
+   - In the same library, 96 books had a broken cover page and 106 had the attribute.
+
+Both bugs are fixed in this release:
+- Every entry GoPDS doesn't change is now copied byte for byte.
+- Cover writes overwrite the existing cover image in place, so nothing is deleted or renamed.
+- These changes were tested against copies of real library books, checked with EPUBCheck
+  before and after.
+
+### What the repair does
+
+At startup GoPDS reads every EPUB under `BOOK_PATH` and **changes nothing**. If it finds
+damage, it logs a `[repair]` line with the counts, and a logged-in admin sees a banner listing
+every affected book. Nothing is written until the admin presses **Repair** and confirms.
+
+The repair only undoes damage it can attribute to the bugs above:
+
+| Problem | Repair | Applied only when |
+|---|---|---|
+| Damaged `mimetype` header | Rewritten stored, with no extra field, still first in the zip | The extra data is nothing but the timestamp fields Go's zip writer adds. Fields written by other tools are left alone. |
+| Broken cover page | The image reference is pointed at the `cover.jpg` GoPDS put in place | The book carries the old cover writer's exact signature (its `cover-image` manifest item and `<meta name="cover">`), and the missing image is one that writer deleted |
+| Deleted image still listed | Its manifest entry is removed | Same signature, and the image is missing from the file |
+| EPUB 2 attribute | `properties="cover-image"` is removed from that one item | Same signature, and the package is EPUB 2 |
+
+Guarantees for every book the repair touches:
+- Everything else in the file is copied byte for byte.
+- The new file is written next to the old one and swapped in only after it passes the same
+  check that guards every GoPDS write.
+- Running the repair a second time finds nothing to do.
+- Broken images GoPDS cannot show it caused are listed in the banner and **left alone**.
+
+Before release, the repair was run on copies of 500 affected books from a real library:
+- Every change matched what the check had planned.
+- Everything else was identical to the original.
+- A second pass found nothing to do.
+- EPUBCheck, run on every one of those books before and after:
+  - `PKG-005` fell from 483 to 0.
+  - Missing-file errors (`RSC-001`, `RSC-007`) fell from 346 to 244; what remains is unrelated
+    damage from the books' own publishers or converters.
+  - 53 books came out fully valid, against none before.
+  - No book gained an error.
+
+### Before you repair
+
+- **Back up your library.** The repair is careful, but these are your files, and after this
+  you have every reason to want a copy.
+- The repair runs one book at a time. Each book is written to a temporary file and swapped in
+  whole, so a reader never sees a half-written book.
+  - It won't start while a rescan or rebuild you started is running.
+  - Repaired books aren't re-indexed afterwards: nothing gopds stores about them changes, and
+    their review state is kept.
+  - GoPDS needs write access to the book files, the same access it needs to edit metadata.
+- Without the web UI:
+  - `GET /api/admin/repair` returns what the check found.
+  - `POST /api/admin/repair/check` runs the check again.
+  - `POST /api/admin/repair/apply` with `{"confirm": true}` repairs every affected book. Add
+    `"paths": [...]`, relative to `BOOK_PATH`, to repair only some of them.
+
+### Check your books yourself (recommended)
+
+You shouldn't have to take GoPDS's word for it, and after this I wouldn't blame you. We
+recommend checking your library with [EPUBCheck](https://www.w3.org/publishing/epubcheck/),
+the W3C's official EPUB validator, before and after repairing. Any other validator you trust
+works too; Calibre's editor, for example, has *Tools → Check book*.
+
+**Install EPUBCheck.** It needs Java.
+- **Debian / Ubuntu:** `sudo apt install epubcheck`
+- **macOS (Homebrew):** `brew install epubcheck`
+- **Anywhere else:** download the latest release zip from
+  <https://github.com/w3c/epubcheck/releases>, unzip it, and run it as
+  `java -jar /path/to/epubcheck.jar` wherever the commands below say `epubcheck`.
+
+**Check one book:**
+
+```sh
+epubcheck "/books/Author/Title/Title.epub"
+```
+
+It prints each problem as `ERROR(CODE)` or `WARNING(CODE)` and ends with a summary. The
+codes these bugs cause are:
+
+| Code | Meaning |
+|---|---|
+| `PKG-005` | Extra field on the `mimetype` entry (the header bug) |
+| `RSC-007` | A page refers to a file that isn't in the book (the broken cover page) |
+| `RSC-001` | The contents list a file that isn't in the book (a deleted image still listed) |
+| `RSC-005` | Includes the EPUB 3 attribute in an EPUB 2 book, among other schema errors |
+
+**Check a whole library**, one line per book with its error codes, and compare the results
+before and after a repair:
+
+```sh
+# bash. Set LIB to your BOOK_PATH as seen from this machine.
+LIB=/books
+check() {
+  find "$LIB" -iname '*.epub' -print0 | sort -z | while IFS= read -r -d '' f; do
+    codes=$(epubcheck "$f" 2>&1 | grep -oE '^(ERROR|FATAL)\([A-Z]+-[0-9]+\)' | sort | uniq -c | tr -s ' ' | tr '\n' ' ')
+    printf '%s\t%s\n' "${f#$LIB/}" "$codes"
+  done
+}
+check > epubcheck-before.tsv     # before pressing Repair
+# ... repair in the GoPDS web UI ...
+check > epubcheck-after.tsv
+diff epubcheck-before.tsv epubcheck-after.tsv
+```
+
+On a large library this takes a while, roughly a second or two per book. Running it on a
+copy, or only on the books the banner lists, is quicker. What you should see:
+- `PKG-005`, and `RSC-007`/`RSC-001` on repaired cover pages, disappear from the "after" file.
+- No book gains an error it didn't have before.
+
+Many retail and older EPUBs carry other errors from their publisher or converter. Those are
+expected, and GoPDS doesn't touch them. If any book shows a **new** error after repair,
+please open an issue and include that book's EPUBCheck output.
+
+If the repair refuses a book, or anything about it looks wrong, please open an issue. I'd
+much rather hear about it than have it happen quietly.
 
 ## Current Capabilities
 
@@ -55,7 +209,7 @@ It builds to a single static binary (pure-Go SQLite, no CGO) and ships as a ~21M
   - Cache cover writes to `data/covers/{id}.jpg` under the working directory
     (`/app/data/covers` in the container), regardless of `DB_PATH`
   - When writing to EPUB, also writes sibling `cover.jpg` next to the EPUB file
-  - EPUB cover normalization prefers canonical `cover.jpg`
+  - Writing a cover to an EPUB overwrites its declared cover image in place (same path and format); a book with no declared cover gets one added, and one whose cover is a GIF or SVG is refused rather than reshaped
   - EPUB rewrites are atomic (temp file plus rename) and keep the original
     file's permission bits
 - Scanner modes:
@@ -87,6 +241,7 @@ All configuration is via environment variables.
 | `ENRICH_RATE_MS` | `1000` | Milliseconds between upstream lookups during background enrichment. |
 | `ENRICH_HTTP_TIMEOUT_MS` | `15000` | How long a single upstream lookup may take before it is abandoned as inconclusive. A timeout is never recorded as "no match". |
 | `WEBHOOK_TOKEN` | *(none)* | Shared secret for `POST /api/admin/webhook/importer`. While unset, that endpoint refuses every request. |
+| `WEBHOOK_CURATE` | `on` | Whether an import or upgrade reported by the webhook is also curated: looked up upstream, with gaps in its metadata and a flagged cover fixed inside the EPUB. `off` keeps the webhook to indexing. |
 | `GOOGLE_BOOKS_API_KEY` | *(none)* | Optional Google Books API key. Without one, lookups share Google's small anonymous quota. |
 | `SMTP_SERVER` | *(none)* | SMTP server for Email Book. Email Book appears only when `SMTP_SERVER`, `SMTP_PORT`, `SMTP_USER` and `SMTP_PASS` are all set. |
 | `SMTP_PORT` | *(none)* | SMTP port. `465` uses implicit TLS; other ports use STARTTLS when offered. |
@@ -630,6 +785,39 @@ on-file-delete -- and it will index what the payload names. The importer's
 **Test** button succeeds, so the connection can be saved, and events that carry
 no file paths (author added, health issues) are accepted quietly rather than
 reported as failures.
+
+**Imports are curated.** An import or upgrade event does more than index: the
+new book is queued, and a background worker looks it up upstream and improves
+the EPUB in place. Setting the token on both ends is taken as consent to that;
+`WEBHOOK_CURATE=off` turns it off. The response lists the queued ids in
+`curation_queued` and returns at once -- curation can take tens of seconds per
+book and runs one book at a time, paced like the bulk pass. The writes are the
+conservative ones the bulk tools make:
+
+- **Metadata gaps only, from an exact match only.** Empty fields (description,
+  subjects, publisher, date, language, identifier) are filled; a value the file
+  already has is never replaced. Weaker matches are stored as proposals and the
+  book is flagged for review.
+- **Same edition, same language.** An exact title-and-author match can be a
+  translation. Unless an ISBN agrees, a match whose language differs from the
+  book's -- or that declares none, when the book does -- is held for review
+  rather than writing, say, an English blurb into a German book.
+- **Covers only when flagged, and only by ISBN.** A cover the scan marked as
+  missing, thin or broken is replaced when an ISBN lookup finds one clearly
+  better. A title search can return another edition's art, so it is not trusted
+  unattended. The new cover goes into the EPUB, a `cover.jpg` beside it, and the
+  thumbnail cache.
+- **Locked books are never touched**, and every EPUB write passes the
+  [damaging-write check](#refusing-a-damaging-write).
+- **Renames, retags and deletes only index.** Curating a retag would answer the
+  importer rewriting a file by rewriting it again.
+
+Each book gets one log line saying what happened, e.g.
+`[curate] 56428 "Peculiar Stars": match exact via openlibrary; wrote description,subjects; cover unchanged (not flagged)`,
+so `docker logs gopds | grep -F '[curate]'` is the audit trail.
+
+The token may travel as `?token=`, since an importer's Webhook connection
+cannot set headers; it is stripped from the URL before the request is logged.
 
 Paths are extracted from anywhere in the payload rather than from one fixed
 schema, since the `*arr` family disagrees about where they live

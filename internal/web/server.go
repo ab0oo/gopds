@@ -51,6 +51,18 @@ type Server struct {
 	enrichOnce sync.Once
 	enricher   *enricher
 
+	// Webhook curation: a queue drained by one worker, and seams for tests.
+	curateOnce sync.Once
+	curateQ    *curateQueue
+	curate     *curateHooks
+
+	// dbWriteMu serialises the short write bursts of webhook indexing and
+	// curation, which otherwise contend for SQLite's single writer.
+	dbWriteMu sync.Mutex
+
+	// repair holds the read-only damage check and any repair an admin runs.
+	repair repairState
+
 	emailOnce sync.Once
 	email     *emailState
 }
@@ -283,6 +295,8 @@ func NewServer(db *database.DB, uiFS embed.FS) *Server {
 
 func (s *Server) Router() http.Handler {
 	r := chi.NewRouter()
+	// Ahead of the logger, which prints the request URI verbatim.
+	r.Use(liftTokenFromQuery)
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
 
@@ -317,7 +331,7 @@ func (s *Server) Router() http.Handler {
 	r.Post("/api/admin/rescan", s.requireAuth(s.HandleRescanLibrary))
 	r.Post("/api/admin/index", s.requireAuth(s.HandleIndexPaths))
 	// Token-authenticated: a webhook cannot hold a session cookie.
-	r.Post("/api/admin/webhook/importer", s.HandleImporterWebhook)
+	r.Post(importerWebhookPath, s.HandleImporterWebhook)
 	r.Get("/api/admin/rebuild/status", s.requireAuth(s.HandleRebuildStatus))
 	r.Get("/api/admin/quality", s.requireAuth(s.HandleQualitySummary))
 	r.Get("/api/admin/quality/queue", s.requireAuth(s.HandleQualityQueue))
@@ -334,6 +348,9 @@ func (s *Server) Router() http.Handler {
 	r.Put("/api/admin/review/{id}/lock", s.requireAuth(s.HandleReviewLock))
 	r.Post("/api/admin/review/{id}/rescore", s.requireAuth(s.HandleReviewRescore))
 	r.Post("/api/admin/covers/upgrade", s.requireAuth(s.HandleCoverUpgrade))
+	r.Get("/api/admin/repair", s.requireAuth(s.HandleRepairStatus))
+	r.Post("/api/admin/repair/check", s.requireAuth(s.HandleRepairCheck))
+	r.Post("/api/admin/repair/apply", s.requireAuth(s.HandleRepairApply))
 	r.Get("/api/openlibrary/search", s.HandleOpenLibrarySearch)
 	r.Get("/covers/{id}.jpg", s.HandleCover)
 	r.Get("/download/{id}", s.HandleDownload)
