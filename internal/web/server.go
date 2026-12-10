@@ -60,6 +60,9 @@ type Server struct {
 	// curation, which otherwise contend for SQLite's single writer.
 	dbWriteMu sync.Mutex
 
+	// repair holds the read-only damage check and any repair an admin runs.
+	repair repairState
+
 	emailOnce sync.Once
 	email     *emailState
 }
@@ -345,6 +348,9 @@ func (s *Server) Router() http.Handler {
 	r.Put("/api/admin/review/{id}/lock", s.requireAuth(s.HandleReviewLock))
 	r.Post("/api/admin/review/{id}/rescore", s.requireAuth(s.HandleReviewRescore))
 	r.Post("/api/admin/covers/upgrade", s.requireAuth(s.HandleCoverUpgrade))
+	r.Get("/api/admin/repair", s.requireAuth(s.HandleRepairStatus))
+	r.Post("/api/admin/repair/check", s.requireAuth(s.HandleRepairCheck))
+	r.Post("/api/admin/repair/apply", s.requireAuth(s.HandleRepairApply))
 	r.Get("/api/openlibrary/search", s.HandleOpenLibrarySearch)
 	r.Get("/covers/{id}.jpg", s.HandleCover)
 	r.Get("/download/{id}", s.HandleDownload)

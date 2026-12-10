@@ -52,6 +52,9 @@ func main() {
 	}
 
 	srv := web.NewServer(db, uiFS)
+	// Read-only: looks for damage earlier releases did to EPUBs, and only
+	// reports it. Repairs need an admin's go-ahead in the web UI.
+	srv.StartRepairCheck()
 	httpServer := &http.Server{
 		Addr:    listenAddr,
 		Handler: srv.Router(),

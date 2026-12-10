@@ -1100,3 +1100,84 @@ button {
 .rate-banner.hidden {
     display: none;
 }
+
+.repair-banner {
+    margin: 0;
+    padding: 1.1rem 1.5rem 1.2rem;
+    background: #3a1418;
+    color: #ffe3e3;
+    border-bottom: 3px solid #c0392b;
+    font-size: 0.95rem;
+    line-height: 1.45;
+}
+
+.repair-banner h2 {
+    margin: 0 0 0.5rem;
+    font-size: 1.35rem;
+    color: #fff;
+}
+
+.repair-banner p,
+.repair-kinds {
+    margin: 0.5rem 0;
+    max-width: 70rem;
+}
+
+.repair-kinds {
+    padding-left: 1.3rem;
+}
+
+.repair-banner code {
+    background: rgba(255, 255, 255, 0.1);
+    padding: 0 0.25em;
+    border-radius: 4px;
+}
+
+.repair-details summary {
+    cursor: pointer;
+    margin: 0.5rem 0;
+}
+
+.repair-list {
+    max-height: 16rem;
+    overflow: auto;
+    margin: 0.3rem 0;
+    padding: 0.4rem 0.4rem 0.4rem 1.6rem;
+    background: rgba(0, 0, 0, 0.25);
+    border-radius: 8px;
+    font-size: 0.85rem;
+}
+
+.repair-what {
+    color: #f5b7b1;
+}
+
+.repair-error {
+    color: #ffd98a;
+}
+
+.repair-actions {
+    display: flex;
+    gap: 0.6rem;
+    margin-top: 0.8rem;
+}
+
+.repair-actions button {
+    border-radius: 10px;
+    border: 1px solid #8e3b36;
+    background: #2a1013;
+    color: #ffe3e3;
+    padding: 0.5rem 1rem;
+    cursor: pointer;
+}
+
+.repair-actions .repair-primary {
+    background: #c0392b;
+    border-color: #e74c3c;
+    color: #fff;
+    font-weight: 600;
+}
+
+.repair-banner a {
+    color: #fff;
+}

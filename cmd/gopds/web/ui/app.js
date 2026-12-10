@@ -78,6 +78,7 @@ const App = {
         authStatus: document.getElementById('auth-status'),
         reviewBtn: document.getElementById('review-btn'),
         rateBanner: document.getElementById('rate-limit-banner'),
+        repairBanner: document.getElementById('repair-banner'),
         groupSeriesToggle: document.getElementById('group-series')
     },
 
@@ -436,6 +437,156 @@ const App = {
         this.startRebuildPolling();
     },
 
+    // --- Repair of damage done by earlier releases -------------------------
+
+    async syncRepairStatus() {
+        if (!this.auth.authenticated) {
+            return;
+        }
+        try {
+            const response = await fetch('/api/admin/repair');
+            if (!response.ok) {
+                return;
+            }
+            const st = await response.json();
+            this.repairStatus = st;
+            this.renderRepairBanner(st);
+            if (st.checking || st.applying) {
+                this.startRepairPolling();
+            } else {
+                this.stopRepairPolling();
+            }
+        } catch (err) {
+            console.error(err);
+        }
+    },
+
+    startRepairPolling() {
+        if (!this.repairPollTimer) {
+            this.repairPollTimer = setInterval(() => this.syncRepairStatus(), 2000);
+        }
+    },
+
+    stopRepairPolling() {
+        if (this.repairPollTimer) {
+            clearInterval(this.repairPollTimer);
+            this.repairPollTimer = null;
+        }
+    },
+
+    renderRepairBanner(st) {
+        const el = this.ui.repairBanner;
+        const books = st.books || [];
+        const justFinished = this.repairRan && !st.applying;
+        if (!st.applying && !justFinished && (st.needing || 0) === 0) {
+            el.classList.add('hidden');
+            el.innerHTML = '';
+            return;
+        }
+        if (!st.applying && !justFinished && sessionStorage.getItem('gopds-repair-later') === String(st.needing)) {
+            el.classList.add('hidden');
+            return;
+        }
+        const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+        const esc = (v) => this.escapeHTML(String(v));
+
+        let body;
+        if (st.applying) {
+            body = `<p class="repair-progress">Repairing\u2026 ${st.done} of ${this.repairTotal || '?'} done.
+                Please leave gopds running until this finishes.</p>`;
+        } else if (justFinished) {
+            const failed = books.filter((b) => b.error);
+            body = `<p><strong>Repair finished.</strong> ${plural(st.repaired, 'book was', 'books were')} repaired${st.failed ? `, ${plural(st.failed, 'book', 'books')} could not be (listed below, unchanged)` : ''}.
+                ${st.needing ? `${plural(st.needing, 'book still needs', 'books still need')} repair.` : 'No damage from earlier releases remains.'}</p>
+                ${failed.length ? `<ul class="repair-list">${failed.map((b) => `<li>${esc(b.path)} — ${esc(b.error)}</li>`).join('')}</ul>` : ''}
+                <div class="repair-actions"><button type="button" data-repair="close">Close</button></div>`;
+        } else {
+            const leftAlone = books.filter((b) => (b.repair.unrepaired || []).length);
+            const rows = books.filter((b) => b.error || b.repair.mimetype || (b.repair.cover_refs || []).length
+                || (b.repair.dropped_items || []).length || b.repair.epub2_properties)
+                .map((b) => {
+                    const r = b.repair;
+                    const what = [];
+                    if (r.mimetype) what.push('mimetype header');
+                    if ((r.cover_refs || []).length) what.push('broken cover page');
+                    if ((r.dropped_items || []).length) what.push('deleted image still listed');
+                    if (r.epub2_properties) what.push('invalid EPUB 2 attribute');
+                    return `<li>${esc(b.path)} <span class="repair-what">${what.join(', ')}</span>${b.error ? ` <span class="repair-error">${esc(b.error)}</span>` : ''}</li>`;
+                }).join('');
+            body = `
+                <h2>Sorry — gopds damaged some of your EPUB files.</h2>
+                <p>Every gopds release up to and including v0.1.0 had two bugs that changed EPUBs in ways it should not have.
+                That was my mistake, I'm sorry, and I'd like to put it right — with your permission.</p>
+                <ul class="repair-kinds">
+                    <li><strong>${plural(st.mimetype, 'book has', 'books have')} a damaged <code>mimetype</code> header.</strong>
+                        Each metadata or cover edit gopds made added a field the EPUB standard forbids there.
+                        Most readers don't care; strict ones (and EPUBCheck) reject the file.</li>
+                    ${st.cover_pages ? `<li><strong>${plural(st.cover_pages, 'book has', 'books have')} a broken cover page.</strong>
+                        "Write cover to EPUB" deleted the old cover image and left the book's cover page pointing at it, so it shows a missing picture.</li>` : ''}
+                    ${st.epub2_attributes ? `<li><strong>${plural(st.epub2_attributes, 'EPUB 2 book has', 'EPUB 2 books have')} an attribute that version does not allow</strong>, added by the same cover writer.</li>` : ''}
+                </ul>
+                <p>Your text, metadata and covers are all still there. The repair changes only what those bugs changed:
+                it rewrites the <code>mimetype</code> header correctly, points broken cover pages at the cover gopds put in place,
+                removes listings for the images it deleted, and drops the invalid attribute. Every other part of each file is copied byte for byte,
+                and a file is only replaced if the result passes the same safety check as every gopds write.
+                ${leftAlone.length ? `${plural(leftAlone.length, 'book also has', 'books also have')} broken images gopds can't show it caused; those are listed but left alone.` : ''}</p>
+                <p><strong>Please back up your library before repairing.</strong> Both bugs are fixed in this release, and nothing has been changed yet.
+                We also recommend checking your books with a validator such as
+                <a href="https://www.w3.org/publishing/epubcheck/" target="_blank" rel="noopener">EPUBCheck</a> before and after;
+                "Repairing damage from earlier releases" in the README explains how, and exactly what the repair does.</p>
+                <details class="repair-details"><summary>Show the ${plural(st.needing, 'affected book', 'affected books')}</summary>
+                    <ul class="repair-list">${rows}</ul>
+                    ${leftAlone.length ? `<p>Left alone:</p><ul class="repair-list">${leftAlone.map((b) => `<li>${esc(b.path)} <span class="repair-what">${(b.repair.unrepaired || []).map(esc).join('; ')}</span></li>`).join('')}</ul>` : ''}
+                </details>
+                <div class="repair-actions">
+                    <button type="button" class="repair-primary" data-repair="apply">Repair ${plural(st.needing, 'book', 'books')}</button>
+                    <button type="button" data-repair="later">Not now</button>
+                </div>`;
+        }
+        el.innerHTML = body;
+        el.classList.remove('hidden');
+        el.querySelectorAll('[data-repair]').forEach((btn) => {
+            btn.addEventListener('click', () => this.onRepairAction(btn.dataset.repair, st));
+        });
+    },
+
+    async onRepairAction(action, st) {
+        if (action === 'later') {
+            sessionStorage.setItem('gopds-repair-later', String(st.needing));
+            this.ui.repairBanner.classList.add('hidden');
+            return;
+        }
+        if (action === 'close') {
+            this.repairRan = false;
+            this.renderRepairBanner(this.repairStatus || st);
+            return;
+        }
+        if (action !== 'apply') {
+            return;
+        }
+        const ok = window.confirm(`Repair ${st.needing} EPUB file(s) in place?\n\nOnly the damage described will be changed, but please make sure you have a backup of your library first.`);
+        if (!ok) {
+            return;
+        }
+        try {
+            const response = await fetch('/api/admin/repair/apply', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ confirm: true })
+            });
+            if (!response.ok) {
+                window.alert(`Repair did not start: ${(await response.text()).trim()}`);
+                return;
+            }
+            this.repairRan = true;
+            this.repairTotal = st.needing;
+            this.startRepairPolling();
+            await this.syncRepairStatus();
+        } catch (err) {
+            console.error(err);
+        }
+    },
+
     async syncRebuildStatus() {
         if (!this.auth.authenticated) {
             this.stopRebuildPolling();
@@ -491,8 +642,11 @@ const App = {
             this.ui.rescanBtn.classList.remove('hidden');
             this.ui.rebuildBtn.classList.remove('hidden');
             this.ui.reviewBtn.classList.remove('hidden');
+            this.syncRepairStatus();
             return;
         }
+        this.stopRepairPolling();
+        this.ui.repairBanner.classList.add('hidden');
         this.ui.authBtn.textContent = 'Admin Login';
         this.ui.authStatus.textContent = 'Read-only mode.';
         this.ui.rescanBtn.classList.add('hidden');
