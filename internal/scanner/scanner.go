@@ -228,6 +228,19 @@ func rewriteOPFSeries(opfContent []byte, series, seriesIndex string) ([]byte, er
 	return result, nil
 }
 
+// copyEntryVerbatim copies a zip entry into w exactly as it was: the stored
+// bytes and the original header, with no decompress/recompress round trip.
+//
+// Re-creating an entry through CreateHeader is not a neutral copy. Because
+// the copied header carries a modification time, Go's writer appends an
+// extended-timestamp extra field -- and on the mimetype entry that breaks
+// the EPUB container rules (epubcheck PKG-005: the mimetype file must have
+// no extra field), which strict readers enforce. It also needlessly
+// recompresses every file in the book.
+func copyEntryVerbatim(w *zip.Writer, f *zip.File) error {
+	return w.Copy(f)
+}
+
 // rewriteEPUBOPF rebuilds the EPUB with its OPF document passed through
 // rewrite, replacing the original atomically.
 func rewriteEPUBOPF(epubPath string, rewrite func([]byte) ([]byte, error)) (*EPUBMetadata, error) {
@@ -260,11 +273,14 @@ func rewriteEPUBOPF(epubPath string, rewrite func([]byte) ([]byte, error)) (*EPU
 
 	writer := zip.NewWriter(tempFile)
 	for _, f := range reader.File {
-		h := f.FileHeader
-		dst, err := writer.CreateHeader(&h)
-		if err != nil {
-			_ = writer.Close()
-			return nil, err
+		if f.Name != opfPath {
+			// Untouched entries are copied raw: same bytes, same header. See
+			// copyEntryVerbatim for why re-creating them is not harmless.
+			if err := copyEntryVerbatim(writer, f); err != nil {
+				_ = writer.Close()
+				return nil, err
+			}
+			continue
 		}
 
 		src, err := f.Open()
@@ -272,34 +288,29 @@ func rewriteEPUBOPF(epubPath string, rewrite func([]byte) ([]byte, error)) (*EPU
 			_ = writer.Close()
 			return nil, err
 		}
-
-		if f.Name == opfPath {
-			opfContent, err := io.ReadAll(src)
-			src.Close()
-			if err != nil {
-				_ = writer.Close()
-				return nil, err
-			}
-
-			updatedContent, err := rewrite(opfContent)
-			if err != nil {
-				_ = writer.Close()
-				return nil, err
-			}
-
-			if _, err := dst.Write(updatedContent); err != nil {
-				_ = writer.Close()
-				return nil, err
-			}
-			continue
-		}
-
-		if _, err := io.Copy(dst, src); err != nil {
-			src.Close()
+		opfContent, err := io.ReadAll(src)
+		src.Close()
+		if err != nil {
 			_ = writer.Close()
 			return nil, err
 		}
-		src.Close()
+
+		updatedContent, err := rewrite(opfContent)
+		if err != nil {
+			_ = writer.Close()
+			return nil, err
+		}
+
+		h := f.FileHeader
+		dst, err := writer.CreateHeader(&h)
+		if err != nil {
+			_ = writer.Close()
+			return nil, err
+		}
+		if _, err := dst.Write(updatedContent); err != nil {
+			_ = writer.Close()
+			return nil, err
+		}
 	}
 
 	if err := writer.Close(); err != nil {
@@ -1410,23 +1421,10 @@ func writeNormalizedCoverToEPUB(epubPath, opfPath string, opf OPF, opfDir string
 			continue
 		}
 
-		h := f.FileHeader
-		dst, err := writer.CreateHeader(&h)
-		if err != nil {
+		if err := copyEntryVerbatim(writer, f); err != nil {
 			_ = writer.Close()
 			return err
 		}
-		src, err := f.Open()
-		if err != nil {
-			_ = writer.Close()
-			return err
-		}
-		if _, err := io.Copy(dst, src); err != nil {
-			src.Close()
-			_ = writer.Close()
-			return err
-		}
-		src.Close()
 	}
 
 	if !wroteOPF {
