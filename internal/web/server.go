@@ -51,6 +51,11 @@ type Server struct {
 	enrichOnce sync.Once
 	enricher   *enricher
 
+	// Webhook curation: a queue drained by one worker, and seams for tests.
+	curateOnce sync.Once
+	curateQ    *curateQueue
+	curate     *curateHooks
+
 	emailOnce sync.Once
 	email     *emailState
 }
@@ -283,6 +288,8 @@ func NewServer(db *database.DB, uiFS embed.FS) *Server {
 
 func (s *Server) Router() http.Handler {
 	r := chi.NewRouter()
+	// Ahead of the logger, which prints the request URI verbatim.
+	r.Use(liftTokenFromQuery)
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
 

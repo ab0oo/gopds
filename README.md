@@ -87,6 +87,7 @@ All configuration is via environment variables.
 | `ENRICH_RATE_MS` | `1000` | Milliseconds between upstream lookups during background enrichment. |
 | `ENRICH_HTTP_TIMEOUT_MS` | `15000` | How long a single upstream lookup may take before it is abandoned as inconclusive. A timeout is never recorded as "no match". |
 | `WEBHOOK_TOKEN` | *(none)* | Shared secret for `POST /api/admin/webhook/importer`. While unset, that endpoint refuses every request. |
+| `WEBHOOK_CURATE` | `on` | Whether an import or upgrade reported by the webhook is also curated: looked up upstream, with gaps in its metadata and a flagged cover fixed inside the EPUB. `off` keeps the webhook to indexing. |
 | `GOOGLE_BOOKS_API_KEY` | *(none)* | Optional Google Books API key. Without one, lookups share Google's small anonymous quota. |
 | `SMTP_SERVER` | *(none)* | SMTP server for Email Book. Email Book appears only when `SMTP_SERVER`, `SMTP_PORT`, `SMTP_USER` and `SMTP_PASS` are all set. |
 | `SMTP_PORT` | *(none)* | SMTP port. `465` uses implicit TLS; other ports use STARTTLS when offered. |
@@ -630,6 +631,39 @@ on-file-delete -- and it will index what the payload names. The importer's
 **Test** button succeeds, so the connection can be saved, and events that carry
 no file paths (author added, health issues) are accepted quietly rather than
 reported as failures.
+
+**Imports are curated.** An import or upgrade event does more than index: the
+new book is queued, and a background worker looks it up upstream and improves
+the EPUB in place. Setting the token on both ends is taken as consent to that;
+`WEBHOOK_CURATE=off` turns it off. The response lists the queued ids in
+`curation_queued` and returns at once -- curation can take tens of seconds per
+book and runs one book at a time, paced like the bulk pass. The writes are the
+conservative ones the bulk tools make:
+
+- **Metadata gaps only, from an exact match only.** Empty fields (description,
+  subjects, publisher, date, language, identifier) are filled; a value the file
+  already has is never replaced. Weaker matches are stored as proposals and the
+  book is flagged for review.
+- **Same edition, same language.** An exact title-and-author match can be a
+  translation. Unless an ISBN agrees, a match whose language differs from the
+  book's -- or that declares none, when the book does -- is held for review
+  rather than writing, say, an English blurb into a German book.
+- **Covers only when flagged, and only by ISBN.** A cover the scan marked as
+  missing, thin or broken is replaced when an ISBN lookup finds one clearly
+  better. A title search can return another edition's art, so it is not trusted
+  unattended. The new cover goes into the EPUB, a `cover.jpg` beside it, and the
+  thumbnail cache.
+- **Locked books are never touched**, and every EPUB write passes the
+  [damaging-write check](#refusing-a-damaging-write).
+- **Renames, retags and deletes only index.** Curating a retag would answer the
+  importer rewriting a file by rewriting it again.
+
+Each book gets one log line saying what happened, e.g.
+`[curate] 56428 "Peculiar Stars": match exact via openlibrary; wrote description,subjects; cover unchanged (not flagged)`,
+so `docker logs gopds | grep -F '[curate]'` is the audit trail.
+
+The token may travel as `?token=`, since an importer's Webhook connection
+cannot set headers; it is stripped from the URL before the request is logged.
 
 Paths are extracted from anywhere in the payload rather than from one fixed
 schema, since the `*arr` family disagrees about where they live

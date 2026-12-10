@@ -839,6 +839,9 @@ type Enrichment struct {
 	CoverSource string    `json:"cover_source"`
 	Locked      bool      `json:"locked"`
 	LastChecked time.Time `json:"last_checked"`
+	// AttemptedAt is when an upstream lookup last ran for the book; zero if
+	// never. Distinct from LastChecked, which every scan updates.
+	AttemptedAt time.Time `json:"attempted_at"`
 }
 
 // SaveEnrichmentTx upserts a quality record. Rows the user has locked are left
@@ -1222,12 +1225,12 @@ func (db *DB) SaveEnrichmentScore(bookID int, quality int, flags string) error {
 func (db *DB) GetEnrichment(bookID int) (*Enrichment, error) {
 	var e Enrichment
 	var locked int
-	var lastChecked sql.NullTime
+	var lastChecked, attemptedAt sql.NullTime
 	err := db.conn.QueryRow(`
-		SELECT book_id, quality, review_flags, meta_source, cover_source, locked, last_checked
+		SELECT book_id, quality, review_flags, meta_source, cover_source, locked, last_checked, attempted_at
 		FROM book_enrichment WHERE book_id = ?`, bookID).
 		Scan(&e.BookID, &e.Quality, &e.ReviewFlags, &e.MetaSource, &e.CoverSource,
-			&locked, &lastChecked)
+			&locked, &lastChecked, &attemptedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -1237,6 +1240,9 @@ func (db *DB) GetEnrichment(bookID int) (*Enrichment, error) {
 	e.Locked = locked == 1
 	if lastChecked.Valid {
 		e.LastChecked = lastChecked.Time
+	}
+	if attemptedAt.Valid {
+		e.AttemptedAt = attemptedAt.Time
 	}
 	return &e, nil
 }
