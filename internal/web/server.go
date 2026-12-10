@@ -324,7 +324,7 @@ func (s *Server) Router() http.Handler {
 	r.Post("/api/admin/rescan", s.requireAuth(s.HandleRescanLibrary))
 	r.Post("/api/admin/index", s.requireAuth(s.HandleIndexPaths))
 	// Token-authenticated: a webhook cannot hold a session cookie.
-	r.Post("/api/admin/webhook/importer", s.HandleImporterWebhook)
+	r.Post(importerWebhookPath, s.HandleImporterWebhook)
 	r.Get("/api/admin/rebuild/status", s.requireAuth(s.HandleRebuildStatus))
 	r.Get("/api/admin/quality", s.requireAuth(s.HandleQualitySummary))
 	r.Get("/api/admin/quality/queue", s.requireAuth(s.HandleQualityQueue))

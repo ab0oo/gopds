@@ -181,10 +181,24 @@ func TestCurateHoldsANonExactMatch(t *testing.T) {
 	if after, _ := os.ReadFile(epub); !bytes.Equal(before, after) {
 		t.Error("EPUB modified on a medium match")
 	}
-	// Stored for a person to decide on.
+	// Stored for a person to decide on, and still flagged after the rescore.
 	props, _ := db.GetProposals(id, true)
 	if len(props) == 0 {
 		t.Error("medium match left no proposals for review")
+	}
+	assertFlagged(t, db, id, "needs_review:medium")
+}
+
+// assertFlagged checks the review marker survived to the database: the
+// rescore at the end of curation rewrites review_flags wholesale.
+func assertFlagged(t *testing.T, db *database.DB, id int, flag string) {
+	t.Helper()
+	enr, err := db.GetEnrichment(id)
+	if err != nil || enr == nil {
+		t.Fatalf("no enrichment row: %v", err)
+	}
+	if !strings.Contains(","+enr.ReviewFlags+",", ","+flag+",") {
+		t.Errorf("review_flags = %q, want it to include %q", enr.ReviewFlags, flag)
 	}
 }
 
@@ -202,6 +216,24 @@ func TestCurateHoldsAMatchInAnotherLanguage(t *testing.T) {
 	}
 	if after, _ := os.ReadFile(epub); !bytes.Equal(before, after) {
 		t.Error("EPUB modified despite a language mismatch")
+	}
+	assertFlagged(t, db, id, "needs_review:language")
+}
+
+// A book declaring no language gets the two-letter code an EPUB uses, not
+// Open Library's MARC code.
+func TestCurateWritesLanguageInEPUBForm(t *testing.T) {
+	meta := `<dc:title>Dream Park</dc:title><dc:creator>Larry Niven</dc:creator><dc:identifier id="u">uuid-1</dc:identifier>`
+	db, id, epub := curateFixture(t, meta)
+	calls := 0
+	s := &Server{db: db, curate: stubLookup(dreamParkMatch("ger", ""), normalize.ConfidenceExact, nil, &calls)}
+
+	res := s.curateBook(nil, id)
+	if !contains(res.Wrote, "language") {
+		t.Fatalf("language not written: %s", res.summary())
+	}
+	if got := liveOf(t, epub).Language; got != "de" {
+		t.Errorf("EPUB language = %q, want de", got)
 	}
 }
 
@@ -430,11 +462,33 @@ func TestWebhookImportQueuesAndRunsCuration(t *testing.T) {
 		t.Fatalf("download: %d %s, want book %d queued", rec.Code, rec.Body.String(), id)
 	}
 
+	// Wait for the worker to finish entirely -- it rescores and stamps after
+	// writing -- so it is not still using the temp dir when the test ends.
+	q := s.curateQueueState()
 	deadline := time.Now().Add(5 * time.Second)
-	for liveOf(t, epub).Description == "" {
+	for {
+		q.mu.Lock()
+		busy := q.running
+		q.mu.Unlock()
+		if !busy {
+			break
+		}
 		if time.Now().After(deadline) {
-			t.Fatal("curation did not write the description within 5s")
+			t.Fatal("curation did not finish within 5s")
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+	if liveOf(t, epub).Description == "" {
+		t.Error("curation did not write the description")
+	}
+}
+
+// Only the webhook's query string is rewritten.
+func TestTokenIsLiftedOnlyOnTheWebhookRoute(t *testing.T) {
+	var sawURI string
+	h := liftTokenFromQuery(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { sawURI = r.RequestURI }))
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/books?token=abc", nil))
+	if !strings.Contains(sawURI, "token=abc") {
+		t.Errorf("another route's query was rewritten: %q", sawURI)
 	}
 }

@@ -187,6 +187,11 @@ type curateResult struct {
 	Held    string   // why a match was stored for review instead of written
 	Cover   string   // what happened to the cover
 	Err     string
+
+	// review is the needs_review marker a held match sets. The rescore at
+	// the end rewrites review_flags wholesale, so it must carry this over or
+	// the book silently drops out of the review queue.
+	review string
 }
 
 func (r curateResult) summary() string {
@@ -267,7 +272,11 @@ func (s *Server) curateBook(client *http.Client, bookID int) curateResult {
 	// Re-read the book: both steps may have changed what it scores.
 	if fresh, ferr := s.db.GetBookByID(strconv.Itoa(bookID)); ferr == nil {
 		q := scanner.RescoreBook(*fresh, bookPath)
-		if err := s.db.SaveEnrichmentScore(bookID, q.Score, normalize.FlagsString(q.Flags)); err != nil {
+		flags := normalize.FlagsString(q.Flags)
+		if out.review != "" {
+			flags = strings.Trim(flags+","+out.review, ",")
+		}
+		if err := s.db.SaveEnrichmentScore(bookID, q.Score, flags); err != nil {
 			out.Err = "rescore: " + err.Error()
 		}
 	}
@@ -298,6 +307,13 @@ func (s *Server) curateMetadata(client *http.Client, book *database.Book, live *
 	if len(proposals) == 0 {
 		return true
 	}
+	for i := range proposals {
+		// Open Library answers in MARC codes (eng, ger); an EPUB carries the
+		// two-letter form. Write the form readers expect.
+		if proposals[i].Field == "language" {
+			proposals[i].New = canonicalLanguage(proposals[i].New)
+		}
+	}
 	stored := make([]database.Proposal, 0, len(proposals))
 	fields := make([]string, 0, len(proposals))
 	for _, p := range proposals {
@@ -314,12 +330,14 @@ func (s *Server) curateMetadata(client *http.Client, book *database.Book, live *
 
 	if conf != normalize.ConfidenceExact {
 		out.Held = conf.String() + " match"
-		_ = s.db.SetEnrichmentReview(book.ID, "needs_review:"+conf.String())
+		out.review = "needs_review:" + conf.String()
+		_ = s.db.SetEnrichmentReview(book.ID, out.review)
 		return true
 	}
 	if reason := languageHold(live.Language, isbn, best); reason != "" {
 		out.Held = reason
-		_ = s.db.SetEnrichmentReview(book.ID, "needs_review:language")
+		out.review = "needs_review:language"
+		_ = s.db.SetEnrichmentReview(book.ID, out.review)
 		return true
 	}
 
@@ -421,7 +439,10 @@ func (s *Server) curateCover(client *http.Client, book *database.Book, bookPath,
 	if err != nil {
 		return "unchanged (convert failed: " + err.Error() + ")"
 	}
-	if err := s.installCover(book, bookPath, jpg); err != nil {
+	if epubWritten, err := s.installCover(book, bookPath, jpg); err != nil {
+		if epubWritten {
+			return "written into the EPUB, then failed: " + err.Error()
+		}
 		return "unchanged (" + err.Error() + ")"
 	}
 	return fmt.Sprintf("replaced %dx%d with %dx%d from %s", curW, curH, best.Width, best.Height, best.Source)
@@ -429,26 +450,27 @@ func (s *Server) curateCover(client *http.Client, book *database.Book, bookPath,
 
 // installCover writes a JPEG cover everywhere a reader may look for it: the
 // EPUB itself, a cover.jpg beside it, and the thumbnail cache. The EPUB goes
-// first, since it is the write that can be refused.
-func (s *Server) installCover(book *database.Book, bookPath string, jpg []byte) error {
+// first, since it is the write that can be refused. It reports whether the
+// EPUB was written, so a later failure is not described as no change.
+func (s *Server) installCover(book *database.Book, bookPath string, jpg []byte) (bool, error) {
 	if err := scanner.WriteCoverBytesToEPUB(bookPath, jpg); err != nil {
-		return fmt.Errorf("writing cover into EPUB: %w", err)
+		return false, fmt.Errorf("writing cover into EPUB: %w", err)
 	}
 	if err := os.WriteFile(filepath.Join(filepath.Dir(bookPath), "cover.jpg"), jpg, 0644); err != nil {
-		return fmt.Errorf("writing sibling cover.jpg: %w", err)
+		return true, fmt.Errorf("writing sibling cover.jpg: %w", err)
 	}
 	if err := os.MkdirAll("./data/covers", 0755); err != nil {
-		return fmt.Errorf("preparing cover cache: %w", err)
+		return true, fmt.Errorf("preparing cover cache: %w", err)
 	}
 	if err := os.WriteFile(fmt.Sprintf("./data/covers/%d.jpg", book.ID), jpg, 0644); err != nil {
-		return fmt.Errorf("writing cover cache: %w", err)
+		return true, fmt.Errorf("writing cover cache: %w", err)
 	}
 	// The EPUB's modification time moved; record it so the next incremental
 	// scan does not re-read the book for a change it already knows about.
 	if info, err := os.Stat(bookPath); err == nil {
 		_ = s.db.UpdateBookMetadata(book.ID, book.Title, book.Author, book.Description, info.ModTime())
 	}
-	return nil
+	return true, nil
 }
 
 // isbnCoverCandidates gathers covers identified by ISBN alone, ranked by the

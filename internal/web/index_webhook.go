@@ -132,6 +132,9 @@ func libraryRoot() string {
 	return root
 }
 
+// importerWebhookPath is the route an importer's Webhook connection calls.
+const importerWebhookPath = "/api/admin/webhook/importer"
+
 // bookFileExts are the extensions worth indexing out of a webhook payload.
 var bookFileExts = []string{".epub", ".mobi", ".azw3", ".azw", ".pdf"}
 
@@ -245,9 +248,14 @@ func (s *Server) HandleImporterWebhook(w http.ResponseWriter, r *http.Request) {
 // An importer's Webhook connection offers no custom headers, so the token has
 // to travel in the URL -- which the request logger would otherwise write out
 // in full on every import. The webhook handler reads the header, so it is
-// unaffected; a header the caller set explicitly wins.
+// unaffected; a header the caller set explicitly wins. Scoped to the webhook
+// route, so no other handler's query string is rewritten.
 func liftTokenFromQuery(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != importerWebhookPath {
+			next.ServeHTTP(w, r)
+			return
+		}
 		q := r.URL.Query()
 		if q.Has("token") {
 			if strings.TrimSpace(r.Header.Get("X-Webhook-Token")) == "" {
