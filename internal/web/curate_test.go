@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"image"
 	"image/jpeg"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,6 +26,13 @@ import (
 // metadata and cover writes, and runs the test from inside it so the
 // ./data/covers cache lands in a temp dir.
 func curateFixture(t *testing.T, metadataInner string) (*database.DB, int, string) {
+	t.Helper()
+	return curateFixtureWith(t, metadataInner, "", nil)
+}
+
+// curateFixtureWith adds manifest items and archive entries, for books that
+// need a real cover.
+func curateFixtureWith(t *testing.T, metadataInner, manifestExtra string, extra map[string][]byte) (*database.DB, int, string) {
 	t.Helper()
 	t.Setenv("CATEGORY_SOURCE", "subject")
 	dir := t.TempDir()
@@ -46,6 +54,10 @@ func curateFixture(t *testing.T, metadataInner string) (*database.DB, int, strin
 		t.Fatal(err)
 	}
 	zw := zip.NewWriter(f)
+	for name, body := range extra {
+		w, _ := zw.Create(name)
+		_, _ = w.Write(body)
+	}
 	for name, body := range map[string]string{
 		"mimetype": "application/epub+zip",
 		"META-INF/container.xml": `<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0">` +
@@ -53,7 +65,7 @@ func curateFixture(t *testing.T, metadataInner string) (*database.DB, int, strin
 		"content.opf": `<?xml version="1.0"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="u">
 <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">` + metadataInner + `</metadata>
-<manifest><item id="t" href="t.xhtml" media-type="application/xhtml+xml"/></manifest>
+<manifest><item id="t" href="t.xhtml" media-type="application/xhtml+xml"/>` + manifestExtra + `</manifest>
 <spine><itemref idref="t"/></spine>
 </package>`,
 		"t.xhtml": `<html><body><p>text</p></body></html>`,
@@ -314,11 +326,44 @@ func coverHooks(t *testing.T, fetched *int) *curateHooks {
 const dreamParkISBN = `<dc:title>Dream Park</dc:title><dc:creator>Larry Niven</dc:creator>` +
 	`<dc:identifier id="u">urn:isbn:9780441166608</dc:identifier><dc:language>en</dc:language>`
 
-func TestCurateReplacesAFlaggedCover(t *testing.T) {
-	db, id, epub := curateFixture(t, dreamParkISBN)
+// coveredBook is a Calibre-style EPUB 2 book: a <meta name="cover"> naming a
+// manifest item, and a title page that shows the image by path -- the shape
+// whose cover page the old normalising write broke.
+func coveredBook(t *testing.T) (*database.DB, int, string) {
+	return curateFixtureWith(t,
+		dreamParkISBN+`<meta name="cover" content="cover"/>`,
+		`<item id="cover" href="cover.jpeg" media-type="image/jpeg"/><item id="tp" href="titlepage.xhtml" media-type="application/xhtml+xml"/>`,
+		map[string][]byte{
+			"cover.jpeg":      jpegBytes(t, 100, 150),
+			"titlepage.xhtml": []byte(`<html><body><img src="cover.jpeg"/></body></html>`),
+		})
+}
+
+func readEntry(t *testing.T, epub, name string) []byte {
+	t.Helper()
+	r, err := zip.OpenReader(epub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	for _, f := range r.File {
+		if f.Name == name {
+			rc, _ := f.Open()
+			defer rc.Close()
+			b, _ := io.ReadAll(rc)
+			return b
+		}
+	}
+	return nil
+}
+
+func TestCurateReplacesAFlaggedCoverInPlace(t *testing.T) {
+	db, id, epub := coveredBook(t)
 	if err := db.SaveEnrichmentScore(id, 40, normalize.ReviewThinCover); err != nil {
 		t.Fatal(err)
 	}
+	opfBefore := readEntry(t, epub, "content.opf")
+	pageBefore := readEntry(t, epub, "titlepage.xhtml")
 	fetched := 0
 	s := &Server{db: db, curate: coverHooks(t, &fetched)}
 
@@ -326,15 +371,47 @@ func TestCurateReplacesAFlaggedCover(t *testing.T) {
 	if !strings.HasPrefix(res.Cover, "replaced") {
 		t.Fatalf("cover %q, want replaced", res.Cover)
 	}
-	// In the EPUB, beside it, and in the cache.
-	if _, _, err := scanner.ReadCoverOption(epub, "cover.jpg"); err != nil {
-		t.Errorf("no cover.jpg inside the EPUB: %v", err)
+	// Same entry, new pixels: the title page's reference still resolves.
+	img, _, err := image.DecodeConfig(bytes.NewReader(readEntry(t, epub, "cover.jpeg")))
+	if err != nil {
+		t.Fatalf("cover.jpeg missing or unreadable after replace: %v", err)
+	}
+	if img.Width != 600 || img.Height != 900 {
+		t.Errorf("cover.jpeg is %dx%d, want the new 600x900", img.Width, img.Height)
+	}
+	if readEntry(t, epub, "cover.jpg") != nil {
+		t.Error("a second cover entry was added instead of replacing in place")
+	}
+	if !bytes.Equal(opfBefore, readEntry(t, epub, "content.opf")) {
+		t.Error("the OPF changed; an in-place replace must not touch it")
+	}
+	if !bytes.Equal(pageBefore, readEntry(t, epub, "titlepage.xhtml")) {
+		t.Error("the title page changed")
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(epub), "cover.jpg")); err != nil {
 		t.Errorf("no sibling cover.jpg: %v", err)
 	}
 	if w, h := normalize.CoverDimensions("./data/covers/" + strconv.Itoa(id) + ".jpg"); w != 600 || h != 900 {
 		t.Errorf("cached cover is %dx%d, want 600x900", w, h)
+	}
+}
+
+// Inventing a cover means editing the manifest; unattended, it is refused.
+func TestCurateWillNotAddACoverToABookWithout(t *testing.T) {
+	db, id, epub := curateFixture(t, dreamParkISBN)
+	if err := db.SaveEnrichmentScore(id, 40, normalize.ReviewNoCover); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(epub)
+	fetched := 0
+	s := &Server{db: db, curate: coverHooks(t, &fetched)}
+
+	res := s.curateBook(nil, id)
+	if !strings.HasPrefix(res.Cover, "unchanged") {
+		t.Errorf("cover %q, want unchanged", res.Cover)
+	}
+	if after, _ := os.ReadFile(epub); !bytes.Equal(before, after) {
+		t.Error("EPUB modified though it declares no cover")
 	}
 }
 

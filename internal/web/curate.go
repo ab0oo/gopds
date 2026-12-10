@@ -3,6 +3,7 @@
 package web
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -216,6 +217,12 @@ func (r curateResult) summary() string {
 }
 
 // curateBook improves one book's EPUB from upstream sources.
+//
+// It runs in two phases. Everything slow -- upstream lookups, the cover
+// download -- happens first, holding nothing. Only then does it take the
+// database write lock it shares with webhook indexing, for the writes alone.
+// Without that, a burst of import webhooks kept SQLite's single writer busy
+// past the busy timeout and curation writes failed with SQLITE_BUSY.
 func (s *Server) curateBook(client *http.Client, bookID int) curateResult {
 	out := curateResult{BookID: bookID, Match: "none", Cover: "unchanged"}
 
@@ -254,22 +261,29 @@ func (s *Server) curateBook(client *http.Client, bookID int) curateResult {
 		return out
 	}
 	isbn := scanner.ISBNFromString(live.Identifier)
-
-	stamp := s.curateMetadata(client, book, live, isbn, &out)
-
-	// Flags come from the scan that indexed the book a moment ago.
 	flags := ""
 	if enr != nil {
-		flags = enr.ReviewFlags
+		flags = enr.ReviewFlags // from the scan that indexed the book a moment ago
 	}
+
+	// Phase 1: network, no locks.
+	local := normalize.MatchInput{Title: book.Title, Author: book.Author, Identifier: isbn}
+	best, conf, lookupErr := s.curateLookup(client, local, isbn)
+	cover := s.prepareCover(client, book.ID, isbn, flags)
+
+	// Phase 2: writes, serialised with webhook indexing.
+	s.dbWriteMu.Lock()
+	defer s.dbWriteMu.Unlock()
+
+	stamp := s.applyCuratedMetadata(book, live, isbn, best, conf, lookupErr, &out)
+
 	// Re-read first: a metadata write changed the cached row, and the cover
 	// step writes that row back.
 	if fresh, ferr := s.db.GetBookByID(strconv.Itoa(bookID)); ferr == nil {
 		book = fresh
 	}
-	out.Cover = s.curateCover(client, book, bookPath, isbn, flags)
+	out.Cover = s.applyCover(book, bookPath, cover)
 
-	// Re-read the book: both steps may have changed what it scores.
 	if fresh, ferr := s.db.GetBookByID(strconv.Itoa(bookID)); ferr == nil {
 		q := scanner.RescoreBook(*fresh, bookPath)
 		flags := normalize.FlagsString(q.Flags)
@@ -282,20 +296,19 @@ func (s *Server) curateBook(client *http.Client, bookID int) curateResult {
 	}
 	if stamp {
 		if err := s.db.MarkEnrichmentAttempted(bookID, time.Now().UTC()); err != nil {
-			log.Printf("[curate] %d: marking attempted: %v", bookID, err)
+			out.Err = strings.TrimPrefix(out.Err+"; marking attempted: "+err.Error(), "; ")
 		}
 	}
 	return out
 }
 
-// curateMetadata looks the book up and writes what an exact match can fill.
-// It reports whether the lookup was conclusive enough to stamp the book as
-// attempted; an upstream refusal says nothing about the book.
-func (s *Server) curateMetadata(client *http.Client, book *database.Book, live *scanner.EPUBMetadata, isbn string, out *curateResult) bool {
-	local := normalize.MatchInput{Title: book.Title, Author: book.Author, Identifier: isbn}
-	best, conf, err := s.curateLookup(client, local, isbn)
-	if err != nil {
-		out.Match = "inconclusive (" + describeInconclusive(err) + ")"
+// applyCuratedMetadata writes what an exact match can fill. It reports whether
+// the lookup was conclusive enough to stamp the book as attempted; an upstream
+// refusal says nothing about the book.
+func (s *Server) applyCuratedMetadata(book *database.Book, live *scanner.EPUBMetadata, isbn string,
+	best *metadataCandidate, conf normalize.Confidence, lookupErr error, out *curateResult) bool {
+	if lookupErr != nil {
+		out.Match = "inconclusive (" + describeInconclusive(lookupErr) + ")"
 		return false
 	}
 	if best == nil || conf == normalize.ConfidenceNone {
@@ -307,16 +320,15 @@ func (s *Server) curateMetadata(client *http.Client, book *database.Book, live *
 	if len(proposals) == 0 {
 		return true
 	}
+	stored := make([]database.Proposal, 0, len(proposals))
+	fields := make([]string, 0, len(proposals))
 	for i := range proposals {
 		// Open Library answers in MARC codes (eng, ger); an EPUB carries the
 		// two-letter form. Write the form readers expect.
 		if proposals[i].Field == "language" {
 			proposals[i].New = canonicalLanguage(proposals[i].New)
 		}
-	}
-	stored := make([]database.Proposal, 0, len(proposals))
-	fields := make([]string, 0, len(proposals))
-	for _, p := range proposals {
+		p := proposals[i]
 		stored = append(stored, database.Proposal{
 			BookID: p.BookID, Field: p.Field, Old: p.Old, New: p.New,
 			Source: p.Source, Confidence: p.Confidence,
@@ -401,59 +413,85 @@ func canonicalLanguage(raw string) string {
 	return v
 }
 
-// curateCover replaces a cover the scan flagged as missing, thin or broken,
-// when an ISBN-identified candidate is clearly better. It describes the
-// outcome for the log line.
+// coverPlan is the network half of a cover replacement: the image already
+// fetched, or the reason there is none.
+type coverPlan struct {
+	note       string // outcome when no image was fetched
+	image      []byte // downloaded image, ready to install
+	from, size string // for the log line
+	oldSize    string
+}
+
+// prepareCover finds and downloads a replacement for a cover the scan flagged
+// as missing, thin or broken, when an ISBN-identified candidate is clearly
+// better.
 //
 // Only ISBN lookups are trusted unattended. A title search can return another
 // edition's artwork, and the size score alone would happily swap it in.
-func (s *Server) curateCover(client *http.Client, book *database.Book, bookPath, isbn, flags string) string {
+func (s *Server) prepareCover(client *http.Client, bookID int, isbn, flags string) coverPlan {
 	f := "," + flags + ","
 	if !strings.Contains(f, ","+normalize.ReviewThinCover+",") &&
 		!strings.Contains(f, ","+normalize.ReviewNoCover+",") &&
 		!strings.Contains(f, ","+normalize.ReviewBadCover+",") {
-		return "unchanged (not flagged)"
+		return coverPlan{note: "unchanged (not flagged)"}
 	}
 	if isbn == "" {
-		return "unchanged (flagged, but no ISBN to search by)"
+		return coverPlan{note: "unchanged (flagged, but no ISBN to search by)"}
 	}
 
-	cachePath := fmt.Sprintf("./data/covers/%d.jpg", book.ID)
-	curW, curH := normalize.CoverDimensions(cachePath)
+	curW, curH := normalize.CoverDimensions(fmt.Sprintf("./data/covers/%d.jpg", bookID))
 	curScore := normalize.CoverScore("cover.jpg", curW, curH)
 
 	candidates := s.curateCovers(client, isbn)
 	if len(candidates) == 0 {
-		return "unchanged (no candidate for ISBN " + isbn + ")"
+		return coverPlan{note: "unchanged (no candidate for ISBN " + isbn + ")"}
 	}
 	best := candidates[0]
 	if normalize.CoverScore("cover.jpg", best.Width, best.Height) <= curScore*11/10 {
-		return fmt.Sprintf("unchanged (%dx%d is no clear improvement on %dx%d)", best.Width, best.Height, curW, curH)
+		return coverPlan{note: fmt.Sprintf("unchanged (%dx%d is no clear improvement on %dx%d)", best.Width, best.Height, curW, curH)}
 	}
-
 	raw, err := s.curateFetch(best.ImageURL)
 	if err != nil {
-		return "unchanged (fetch failed: " + err.Error() + ")"
+		return coverPlan{note: "unchanged (fetch failed: " + err.Error() + ")"}
 	}
-	jpg, err := scanner.ConvertImageToJPEG(raw)
+	return coverPlan{
+		image: raw, from: best.Source,
+		size:    fmt.Sprintf("%dx%d", best.Width, best.Height),
+		oldSize: fmt.Sprintf("%dx%d", curW, curH),
+	}
+}
+
+// applyCover installs a prepared cover and describes the outcome for the log.
+func (s *Server) applyCover(book *database.Book, bookPath string, plan coverPlan) string {
+	if plan.image == nil {
+		return plan.note
+	}
+	written, err := s.installCover(book, bookPath, plan.image)
 	if err != nil {
-		return "unchanged (convert failed: " + err.Error() + ")"
-	}
-	if epubWritten, err := s.installCover(book, bookPath, jpg); err != nil {
-		if epubWritten {
+		if written {
 			return "written into the EPUB, then failed: " + err.Error()
 		}
 		return "unchanged (" + err.Error() + ")"
 	}
-	return fmt.Sprintf("replaced %dx%d with %dx%d from %s", curW, curH, best.Width, best.Height, best.Source)
+	return fmt.Sprintf("replaced %s with %s from %s", plan.oldSize, plan.size, plan.from)
 }
 
-// installCover writes a JPEG cover everywhere a reader may look for it: the
-// EPUB itself, a cover.jpg beside it, and the thumbnail cache. The EPUB goes
-// first, since it is the write that can be refused. It reports whether the
-// EPUB was written, so a later failure is not described as no change.
-func (s *Server) installCover(book *database.Book, bookPath string, jpg []byte) (bool, error) {
-	if err := scanner.WriteCoverBytesToEPUB(bookPath, jpg); err != nil {
+// installCover overwrites the EPUB's own cover image in place, then refreshes
+// the cover.jpg beside the book and the thumbnail cache. The EPUB goes first,
+// since it is the write that can be refused. It reports whether the EPUB was
+// written, so a later failure is not described as no change.
+//
+// A book with no declared JPEG/PNG cover is left alone: inventing a cover
+// entry means editing the manifest, which is not a change to make unattended.
+func (s *Server) installCover(book *database.Book, bookPath string, raw []byte) (bool, error) {
+	jpg, err := scanner.ConvertImageToJPEG(raw)
+	if err != nil {
+		return false, fmt.Errorf("converting cover: %w", err)
+	}
+	if _, err := scanner.ReplaceCoverImageInPlace(bookPath, raw); err != nil {
+		if errors.Is(err, scanner.ErrNoReplaceableCover) {
+			return false, fmt.Errorf("the EPUB declares no JPEG/PNG cover to replace")
+		}
 		return false, fmt.Errorf("writing cover into EPUB: %w", err)
 	}
 	if err := os.WriteFile(filepath.Join(filepath.Dir(bookPath), "cover.jpg"), jpg, 0644); err != nil {

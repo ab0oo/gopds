@@ -56,6 +56,10 @@ type Server struct {
 	curateQ    *curateQueue
 	curate     *curateHooks
 
+	// dbWriteMu serialises the short write bursts of webhook indexing and
+	// curation, which otherwise contend for SQLite's single writer.
+	dbWriteMu sync.Mutex
+
 	emailOnce sync.Once
 	email     *emailState
 }

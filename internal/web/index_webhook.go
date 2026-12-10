@@ -86,7 +86,9 @@ func (s *Server) indexPathsOrConflict(w http.ResponseWriter, paths []string, for
 	}
 
 	sc := scanner.New(s.db)
+	s.dbWriteMu.Lock()
 	outcomes, err := sc.IndexPaths(libraryRoot(), paths, force)
+	s.dbWriteMu.Unlock()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 		return
