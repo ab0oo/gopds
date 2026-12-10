@@ -222,6 +222,7 @@ var (
 	imageRefAttr = regexp.MustCompile(`(?i)\b(?:src|xlink:href|href)\s*=\s*("[^"]*"|'[^']*')`)
 	imageExt     = regexp.MustCompile(`(?i)\.(?:jpe?g|png|gif)$`)
 	manifestItem = regexp.MustCompile(`(?is)<(?:[a-zA-Z_][\w.-]*:)?item\b[^>]*?/?>`)
+	closingItem  = regexp.MustCompile(`(?is)^\s*</(?:[a-zA-Z_][\w.-]*:)?item\s*>`)
 )
 
 func planRepair(files []*zip.File) (EPUBRepair, map[string][]byte, error) {
@@ -308,11 +309,11 @@ func planRepair(files []*zip.File) (EPUBRepair, map[string][]byte, error) {
 		byID[it.ID] = p
 		if strings.HasPrefix(strings.ToLower(it.MediaType), "image/") && names[p] == nil {
 			missingItems[p] = true
-			for _, m := range manifestItem.FindAllString(opf, -1) {
-				if extractAttrValue(m, "id") == it.ID {
-					opf = strings.Replace(opf, m, "", 1)
-					plan.DroppedItems = append(plan.DroppedItems, it.Href)
-				}
+			if next, ok := dropManifestItem(opf, it.ID); ok {
+				opf = next
+				plan.DroppedItems = append(plan.DroppedItems, it.Href)
+			} else {
+				plan.Unrepaired = append(plan.Unrepaired, "manifest item "+it.Href+" (missing, but still referenced or not removable cleanly)")
 			}
 		}
 	}
@@ -370,6 +371,11 @@ func planRepair(files []*zip.File) (EPUBRepair, map[string][]byte, error) {
 			escaped, _ := xmlEscape(rel)
 			return strings.Replace(attr, quoted, quoted[:1]+escaped+quoted[:1], 1)
 		})
+		if changed && wellFormedXML(raw) && !wellFormedXML([]byte(newBody)) {
+			// Cannot happen for an attribute-value swap, but a page is
+			// never left less parseable than it was.
+			return plan, nil, fmt.Errorf("repairing %s would leave it malformed", doc)
+		}
 		if changed {
 			contents[f.Name] = []byte(newBody)
 		}
@@ -418,4 +424,42 @@ func FormatRepair(r EPUBRepair) string {
 		parts = append(parts, fmt.Sprintf("%d broken reference(s) left alone", n))
 	}
 	return strings.Join(parts, ", ")
+}
+
+// dropManifestItem removes the one manifest item with the given id, whether
+// written <item …/> or <item …></item>. It refuses (ok false) when the id is
+// referenced anywhere else in the package -- a spine itemref, a fallback, a
+// guide or meta -- since removing it would leave that reference dangling, and
+// when the element is not exactly one empty item.
+func dropManifestItem(opf, id string) (string, bool) {
+	var start, end int
+	found := 0
+	for _, loc := range manifestItem.FindAllStringIndex(opf, -1) {
+		tag := opf[loc[0]:loc[1]]
+		if extractAttrValue(tag, "id") != id {
+			continue
+		}
+		found++
+		start, end = loc[0], loc[1]
+		if !strings.HasSuffix(tag, "/>") {
+			// <item …></item>: the closing tag must follow, with nothing
+			// but whitespace between.
+			m := closingItem.FindStringIndex(opf[end:])
+			if m == nil || m[0] != 0 {
+				return opf, false
+			}
+			end += m[1]
+		}
+	}
+	if found != 1 {
+		return opf, false
+	}
+	rest := opf[:start] + opf[end:]
+	// Attributes that point at a manifest id: spine itemrefs, fallbacks,
+	// the NCX toc, media overlays, meta content (a cover) and refines.
+	ref := regexp.MustCompile(`(?i)\b(?:idref|fallback|fallback-style|toc|media-overlay|content|refines)\s*=\s*["']#?` + regexp.QuoteMeta(id) + `["']`)
+	if ref.MatchString(rest) {
+		return opf, false
+	}
+	return rest, true
 }

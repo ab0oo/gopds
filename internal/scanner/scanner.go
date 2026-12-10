@@ -1683,6 +1683,7 @@ func authorFromLibraryPath(root, bookPath string) string {
 // refuse is making a file worse than we found it.
 type opfIntegrity struct {
 	metadataClosed  bool
+	wellFormed      bool
 	uniqueID        string
 	uniqueIDRsolves bool
 	liveRefines     map[string]struct{}
@@ -1706,6 +1707,7 @@ var (
 func summariseOPF(doc []byte) opfIntegrity {
 	s := opfIntegrity{
 		metadataClosed: opfMetaCloseRe.Match(doc),
+		wellFormed:     wellFormedXML(doc),
 		liveRefines:    map[string]struct{}{},
 		counts:         map[string]int{},
 		attributed:     map[string]int{},
@@ -1776,6 +1778,10 @@ func (after opfIntegrity) regressionAgainst(before opfIntegrity) error {
 			return fmt.Errorf("dc:%s elements carrying attributes dropped from %d to %d (opf:scheme, opf:role, file-as or id was stripped)",
 				tag, before.attributed[tag], after.attributed[tag])
 		}
+	}
+	// Last, so a more specific diagnosis above wins.
+	if before.wellFormed && !after.wellFormed {
+		return fmt.Errorf("the package document is no longer well-formed XML")
 	}
 	return nil
 }
@@ -2221,4 +2227,17 @@ func pathSuffixes(p string) []string {
 		out = append(out, filepath.Join(parts[i:]...))
 	}
 	return out
+}
+
+// wellFormedXML reports whether doc parses as XML from start to end. HTML
+// entities are accepted, since package documents in the wild use them.
+func wellFormedXML(doc []byte) bool {
+	d := xml.NewDecoder(bytes.NewReader(doc))
+	d.Strict = true
+	d.Entity = xml.HTMLEntity
+	for {
+		if _, err := d.Token(); err != nil {
+			return err == io.EOF
+		}
+	}
 }

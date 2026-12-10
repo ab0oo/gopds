@@ -702,6 +702,23 @@ func TestAssertNoRewriteRegressionRefusesRealDamage(t *testing.T) {
 }
 
 // It must not block legitimate edits, or it is worse than useless.
+// A rewrite that leaves the package unparseable is refused, whatever else it
+// kept.
+func TestAssertNoRewriteRegressionRefusesMalformedXML(t *testing.T) {
+	dir := t.TempDir()
+	good := `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="u"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>T</dc:title><dc:identifier id="u">x</dc:identifier></metadata><manifest><item id="a" href="a.jpg" media-type="image/jpeg"></item></manifest><spine/></package>`
+	bad := strings.Replace(good, `<item id="a" href="a.jpg" media-type="image/jpeg">`, "", 1)
+	before := buildEPUBWithOPF(t, dir, "before.epub", good)
+	after := buildEPUBWithOPF(t, dir, "after.epub", bad)
+	if err := assertNoRewriteRegression(before, after); err == nil || !strings.Contains(err.Error(), "well-formed") {
+		t.Fatalf("err = %v, want a well-formedness refusal", err)
+	}
+	// An original that was already malformed is no baseline to hold to.
+	if err := assertNoRewriteRegression(after, after); err != nil {
+		t.Errorf("pre-existing malformation refused: %v", err)
+	}
+}
+
 func TestAssertNoRewriteRegressionAllowsGoodWrites(t *testing.T) {
 	cases := []struct{ name, after string }{
 		{"identical", richOPF},

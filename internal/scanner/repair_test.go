@@ -309,3 +309,32 @@ func TestRelativeZipPath(t *testing.T) {
 		}
 	}
 }
+
+// Some packages write empty elements as <item …></item>. Removing only the
+// opening tag leaves a stray </item> and an unparseable package: seen on a
+// real library book.
+func TestRepairEPUBDropsAnItemWrittenWithAClosingTag(t *testing.T) {
+	opf := `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="u"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>T</dc:title><dc:identifier id="u">x</dc:identifier><meta name="cover" content="cover-image"/></metadata>
+<manifest>
+<item id="t" href="t.xhtml" media-type="application/xhtml+xml"></item>
+<item media-type="image/jpeg" href="images/Cover.jpg" id="old-cover"></item>
+<item id="kept" href="images/Gone.jpg" media-type="image/jpeg"></item>
+<item id="cover-image" href="cover.jpg" media-type="image/jpeg"/>
+</manifest><spine><itemref idref="t"/><itemref idref="kept"/></spine><guide><reference type="old-cover" href="t.xhtml"/></guide></package>`
+	p := buildRawEPUB(t, nil, zip.Store, opf, map[string]string{"OEBPS/t.xhtml": `<html/>`, "OEBPS/cover.jpg": "J"})
+	got, err := RepairEPUB(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := entry(t, p, "OEBPS/content.opf")
+	if !wellFormedXML(after) {
+		t.Fatalf("package no longer parses:\n%s", after)
+	}
+	if len(got.DroppedItems) != 1 || got.DroppedItems[0] != "images/Cover.jpg" || strings.Contains(string(after), "Cover.jpg") {
+		t.Errorf("dropped = %v\n%s", got.DroppedItems, after)
+	}
+	// An item the spine still refers to stays, and is reported.
+	if !strings.Contains(string(after), `id="kept"`) || len(got.Unrepaired) != 1 {
+		t.Errorf("a referenced item was dropped or not reported: %v\n%s", got.Unrepaired, after)
+	}
+}
