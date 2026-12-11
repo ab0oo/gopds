@@ -91,6 +91,13 @@ jobs:
       # read Calibre's field, so a series written through the editor never
       # reached the shelf on a book with no Calibre field and was overridden
       # by a stale one on a book that had it.
+      # A book's id is its identity: review state, locks and download links
+      # hang off it. A file that moves within the library must keep its row,
+      # and an ambiguous move must be left alone rather than guessed at -- a
+      # wrong relink puts one book's history on another book.
+      - name: A moved book keeps its identity
+        run: go test ./internal/scanner/ -count=1 -v -run 'TestARenamedAuthorFolderKeepsTheBookIDs|TestAmbiguousMovesAreNotGuessed|TestACopyIsNotTreatedAsAMove|TestRelinkNeedsMoreThanAFilename|TestBookIDsSurviveRebuildAndLibraryMove'
+
       - name: The shelf records what the book declares
         run: go test ./internal/scanner/ -count=1 -v -run 'TestAScanRecordsTheSeriesTheBookDeclares|TestTheCatalogueAndTheEditorAgreeOnTheSeries'
 

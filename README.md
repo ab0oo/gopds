@@ -250,6 +250,15 @@ much rather hear about it than have it happen quietly.
     file's permission bits
 - Scanner modes:
   - Incremental rescan (changed/new books only, based on file mod time)
+  - A book that moves keeps its id. Review state, locks and download links
+    all hang off the book id, so a file found at a new path is matched back to
+    its existing row rather than indexed as a new book -- whether the whole
+    library moved to a different mount or an author folder was renamed
+    underneath it. The match needs at least the book's own directory and
+    filename to agree, needs to be unambiguous, and needs the old file to be
+    genuinely gone; a copy left in place gets its own row, and several
+    candidates mean the file is indexed as new rather than guessed at. A
+    wrong relink would put one book's history on another.
   - Neither a rescan nor a forced rescan removes rows for books whose files
     are gone. Only `POST /api/admin/rebuild` prunes, and it clears and
     re-derives the cover cache at the same time. If you delete books from the

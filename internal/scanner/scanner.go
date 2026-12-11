@@ -1184,6 +1184,9 @@ type Scanner struct {
 	// seen holds every EPUB path the last Start walked, changed or not, so
 	// a full rebuild can tell which rows no longer have a file.
 	seen map[string]struct{}
+	// moved recognises a file that has moved within the library, built once
+	// per scan. See relink.go.
+	moved *movedBookIndex
 }
 
 func New(db *database.DB) *Scanner {
@@ -1207,6 +1210,14 @@ func (s *Scanner) Start(root string) error {
 	categorySource := resolveCategorySource()
 
 	stats := scanStats{}
+
+	// Read every recorded path once, so a file found somewhere new can be
+	// recognised as a book that moved rather than indexed as a new one.
+	if rows, err := s.db.AllBookPaths(); err != nil {
+		log.Printf("⚠  could not read existing paths, moves will look like new books: %v", err)
+	} else {
+		s.moved = newMovedBookIndex(rows)
+	}
 
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -2305,6 +2316,15 @@ func (s *Scanner) indexBookTx(tx *sql.Tx, realPath, path string, info fs.FileInf
 		log.Printf("❌ Error relinking %s: %v", path, err)
 	} else if moved {
 		stats.Relinked++
+	} else if s.moved != nil {
+		// Or a book that moved WITHIN the library, which changes the relative
+		// path the check above keys on. A renamed author folder is the common
+		// case and it used to retire the book's id.
+		if relinked, err := s.relinkMovedWithinLibrary(tx, s.moved, relPath, path); err != nil {
+			log.Printf("❌ Error relinking moved book %s: %v", path, err)
+		} else if relinked {
+			stats.Relinked++
+		}
 	}
 	stats.Rescanned++
 
