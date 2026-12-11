@@ -34,18 +34,19 @@ func writeBook(t *testing.T, root, rel, title, author string) string {
 		t.Fatal(err)
 	}
 	zw := zip.NewWriter(f)
-	for n, body := range map[string]string{
-		"mimetype":               "application/epub+zip",
-		"META-INF/container.xml": `<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>`,
-		"content.opf": `<package><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">` +
+	// mimetype first, as OCF requires.
+	for _, e := range []struct{ name, body string }{
+		{"mimetype", "application/epub+zip"},
+		{"META-INF/container.xml", `<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>`},
+		{"content.opf", `<package><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">` +
 			`<dc:title>` + title + `</dc:title><dc:creator>` + author + `</dc:creator>` +
-			`</metadata><manifest/></package>`,
+			`</metadata><manifest/></package>`},
 	} {
-		w, err := zw.Create(n)
+		w, err := zw.Create(e.name)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := w.Write([]byte(body)); err != nil {
+		if _, err := w.Write([]byte(e.body)); err != nil {
 			t.Fatal(err)
 		}
 	}

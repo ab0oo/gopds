@@ -3,9 +3,13 @@
 /**
  * GoPDS Client Application
  */
+// Separator for the multi-author box. Semicolon, not comma: reversed names
+// ("Clarke, Arthur C.") make a comma ambiguous.
+const AUTHOR_SEPARATOR = ';';
+
 const FIELDS = [
     { key: 'title', label: 'Title', type: 'input' },
-    { key: 'author', label: 'Author', type: 'input' },
+    { key: 'author', label: 'Author(s) (semicolon-separated)', type: 'input' },
     { key: 'language', label: 'Language', type: 'input' },
     { key: 'identifier', label: 'Identifier (ISBN/ID)', type: 'input' },
     { key: 'publisher', label: 'Publisher', type: 'input' },
@@ -868,6 +872,14 @@ const App = {
     },
 
     applyFiltersAndRender() {
+        this.applyFilters();
+        this.render(true);
+    },
+
+    // applyFilters recomputes filteredBooks without touching the DOM, so a
+    // caller that wants to keep the reader's position can re-filter and then
+    // render deliberately.
+    applyFilters() {
         const term = (this.ui.search.value || '').toLowerCase();
         this.filteredBooks = this.allBooks.filter((b) => {
             const author = (b.author || '').trim();
@@ -910,7 +922,6 @@ const App = {
             return (b.title || '').toLowerCase().includes(term) ||
                 (b.author || '').toLowerCase().includes(term);
         });
-        this.render(true);
     },
 
     handleScroll() {
@@ -1163,14 +1174,47 @@ const App = {
             }
         });
 
-        this.ui.coverGrid.innerHTML = candidates.map((c, idx) => `
+        // What to pre-select, and what to call it.
+        //
+        // This used to check `c.is_current || idx === 0`, so when nothing
+        // matched the first candidate was checked anyway and the form looked
+        // as though it were showing the cover in use. On a book whose package
+        // document declares no cover that is a guess wearing the clothes of a
+        // fact -- and the guess and the displayed cover were often different
+        // images, which is exactly how this was noticed.
+        const currentIdx = candidates.findIndex((c) => c.is_current);
+        const declaredIdx = candidates.findIndex((c) => c.declared);
+        const preselect = currentIdx >= 0 ? currentIdx : declaredIdx;
+
+        this.ui.coverGrid.innerHTML = candidates.map((c, idx) => {
+            const badges = [];
+            if (c.is_current) {
+                badges.push('in use now');
+            }
+            if (c.declared) {
+                badges.push('named by the book');
+            }
+            const meta = [
+                c.width > 0 && c.height > 0 ? `${c.width}x${c.height}` : '',
+                this.escapeHTML(c.media_type || ''),
+                c.source ? this.escapeHTML(c.source) : '',
+                ...badges,
+            ].filter(Boolean).join(' | ');
+            return `
             <label class="cover-option">
-                <input type="radio" name="cover-candidate" value="${this.escapeHTML(c.key)}" ${c.is_current || idx === 0 ? 'checked' : ''}>
+                <input type="radio" name="cover-candidate" value="${this.escapeHTML(c.key)}" ${idx === preselect ? 'checked' : ''}>
                 <img src="${this.escapeHTML(c.preview_url)}" alt="${this.escapeHTML(c.name)}">
                 <span>${this.escapeHTML(c.name)}</span>
-                <small>${c.width > 0 && c.height > 0 ? `${c.width}x${c.height} ` : ''}${this.escapeHTML(c.media_type || '')}${c.source ? ` | ${this.escapeHTML(c.source)}` : ''}${c.is_current ? ' | current' : ''}</small>
-            </label>
-        `).join('');
+                <small>${meta}</small>
+            </label>`;
+        }).join('');
+
+        if (currentIdx < 0 && candidates.length > 0) {
+            const note = declaredIdx >= 0
+                ? 'The cover on screen is not one of these images; the one named by the book is pre-selected.'
+                : 'The cover on screen is not one of these images, and the book does not name one. Nothing is pre-selected.';
+            this.ui.coverModalStatus.textContent = note;
+        }
     },
 
     async fetchOnlineCoverCandidates() {
@@ -1290,7 +1334,9 @@ const App = {
             const payload = await response.json();
             const bookId = this.coverModalBookId;
             this.coverVersion[bookId] = Date.now();
-            this.render(true);
+            // Update just this card rather than re-rendering the library, so
+            // the reader keeps their place.
+            this.refreshBookCardCover(bookId);
             this.ui.coverModalStatus.textContent = payload.wrote_to_epub
                 ? 'Cover updated in cache and EPUB.'
                 : 'Cover cache updated.';
@@ -1301,6 +1347,11 @@ const App = {
                 this.refreshReviewRowCover(bookId);
                 await this.rescoreBookQuietly(bookId);
             }
+
+            // The work is done, so get out of the way. Leaving the modal open
+            // on a success message means a second click to dismiss it, and the
+            // next thing the reader wants is the page they were already on.
+            this.closeCoverModal();
         } catch (err) {
             this.ui.coverModalStatus.textContent = `Error: ${err.message}`;
             console.error(err);
@@ -1315,6 +1366,11 @@ const App = {
             return;
         }
         this.modalBookId = book.id;
+        // Until the live read lands, the inputs hold nothing we may act on --
+        // possibly the PREVIOUS book's values. Saving in that state would
+        // write one book's metadata into another's file.
+        this.modalFieldsLoaded = false;
+        this.loadedFields = {};
         this.openLibraryResults = [];
         this.selectedOpenLibrary = null;
 
@@ -1356,26 +1412,78 @@ const App = {
         this.restoreReviewModal();
     },
 
-    fillLocalFields(meta) {
-        FIELDS.forEach((f) => {
-            if (f.key === 'subjects') {
-                const value = Array.isArray(meta.subjects) ? meta.subjects.join(', ') : '';
-                this.ui.fieldInputs[f.key].value = value;
-                return;
+    // AUTHOR_SEPARATOR is ';' and not ',' on purpose: a great many author
+    // names are stored reversed -- "Clarke, Arthur C." -- so a comma cannot
+    // tell a second author from a surname.
+    fieldValueFrom(meta, key) {
+        if (key === 'subjects') {
+            return Array.isArray(meta.subjects) ? meta.subjects.join(', ') : '';
+        }
+        if (key === 'author') {
+            // Show every contributor the record names. The box used to show
+            // the first and nothing else, so a co-author was invisible even
+            // when the file declared one.
+            const list = Array.isArray(meta.authors) ? meta.authors.filter(Boolean) : [];
+            if (list.length > 1) {
+                return list.join(AUTHOR_SEPARATOR + ' ');
             }
-            this.ui.fieldInputs[f.key].value = meta[f.key] || '';
-        });
+            return meta.author || list[0] || '';
+        }
+        return meta[key] || '';
     },
 
+    fillLocalFields(meta) {
+        this.loadedFields = {};
+        // How many contributors the file declares decides whether a later save
+        // speaks for the whole list: dropping a co-author has to be expressible.
+        this.loadedAuthorCount = Array.isArray(meta.authors)
+            ? meta.authors.filter(Boolean).length
+            : (meta.author ? 1 : 0);
+        FIELDS.forEach((f) => {
+            const value = this.fieldValueFrom(meta, f.key);
+            this.ui.fieldInputs[f.key].value = value;
+            // Keep what the file said, so a save can tell an edit from a
+            // field nobody touched.
+            this.loadedFields[f.key] = value;
+        });
+        this.modalFieldsLoaded = true;
+    },
+
+    // collectLocalFields returns only the fields the user actually changed.
+    //
+    // It used to return all ten, every time. That made a blank input
+    // indistinguishable from a deliberate erasure, and the server -- which now
+    // honours an explicit empty string as a clear -- would have taken it as
+    // one. A field the editor never touched is no longer in the request at
+    // all, so there is nothing for either side to misread.
     collectLocalFields() {
         const payload = {};
         FIELDS.forEach((f) => {
-            let value = this.ui.fieldInputs[f.key].value || '';
+            const value = this.ui.fieldInputs[f.key].value || '';
+            if (value === (this.loadedFields[f.key] || '')) {
+                return;
+            }
             if (f.key === 'subjects') {
                 payload.subjects = value
                     .split(',')
                     .map((v) => v.trim())
                     .filter(Boolean);
+                return;
+            }
+            if (f.key === 'author') {
+                const names = value
+                    .split(AUTHOR_SEPARATOR)
+                    .map((v) => v.trim())
+                    .filter(Boolean);
+                // Send the list whenever more than one name is in play, and
+                // whenever the file already had more than one -- otherwise
+                // deleting a co-author would be unexpressible, since a lone
+                // `author` only ever rewrites the primary element.
+                if (names.length > 1 || this.loadedAuthorCount > 1) {
+                    payload.authors = names;
+                } else {
+                    payload.author = value;
+                }
                 return;
             }
             payload[f.key] = value;
@@ -1393,9 +1501,22 @@ const App = {
             return;
         }
 
+        if (!this.modalFieldsLoaded) {
+            this.ui.modalStatus.textContent =
+                'Metadata never loaded from the EPUB -- reopen this book before saving.';
+            return;
+        }
+
         const payload = this.collectLocalFields();
+        if (Object.keys(payload).length === 0) {
+            // Nothing to write. Rewriting the EPUB anyway would churn the file
+            // for no reason.
+            this.ui.modalStatus.textContent = 'No changes.';
+            this.closeModal();
+            return;
+        }
         this.ui.modalSave.disabled = true;
-        this.ui.modalStatus.textContent = 'Saving all fields to EPUB...';
+        this.ui.modalStatus.textContent = `Saving ${Object.keys(payload).length} changed field(s) to EPUB...`;
 
         try {
             const response = await fetch(`/api/books/${this.modalBookId}/metadata`, {
@@ -1415,7 +1536,9 @@ const App = {
             const updated = await response.json();
             this.fillLocalFields(updated);
             this.updateBookCardStateFromMetadata(updated);
-            this.applyFiltersAndRender();
+            // Refresh the one card rather than re-rendering the library, so
+            // the reader is left exactly where they were before the edit.
+            this.refreshBookCard(this.modalBookId);
             this.ui.modalStatus.textContent = 'Saved to EPUB and DB cache.';
             if (this.returnToReview) {
                 await this.rescoreBookQuietly(this.modalBookId);
@@ -1488,7 +1611,7 @@ const App = {
     renderOpenLibraryResults() {
         this.ui.olResults.innerHTML = this.openLibraryResults.map((r, idx) => `
             <button type="button" class="ol-result-select" data-result-index="${idx}">
-                ${this.escapeHTML(r.title || 'Untitled')} | ${this.escapeHTML(r.author || 'Unknown')} | ${this.escapeHTML(r.source || 'unknown')}
+                ${this.escapeHTML(r.title || 'Untitled')} | ${this.escapeHTML(this.fieldValueFrom(r, 'author') || 'Unknown')} | ${this.escapeHTML(r.source || 'unknown')}
             </button>
         `).join('');
     },
@@ -1510,11 +1633,7 @@ const App = {
             if (!cell) {
                 return;
             }
-            let value = picked[f.key];
-            if (f.key === 'subjects') {
-                value = Array.isArray(picked.subjects) ? picked.subjects.join(', ') : '';
-            }
-            cell.textContent = value || '-';
+            cell.textContent = this.fieldValueFrom(picked, f.key) || '-';
         });
     },
 
@@ -1533,14 +1652,9 @@ const App = {
             return;
         }
 
-        if (field === 'subjects') {
-            const value = Array.isArray(this.selectedOpenLibrary.subjects)
-                ? this.selectedOpenLibrary.subjects.join(', ')
-                : '';
-            this.ui.fieldInputs.subjects.value = value;
-        } else {
-            this.ui.fieldInputs[field].value = this.selectedOpenLibrary[field] || '';
-        }
+        // Applying the author of a two-author result brings both across; it
+        // used to bring the first and drop the other silently.
+        this.ui.fieldInputs[field].value = this.fieldValueFrom(this.selectedOpenLibrary, field);
 
         this.ui.modalStatus.textContent = `Applied ${field} from Open Library.`;
     },
@@ -1835,7 +1949,8 @@ const App = {
                 this.ui.fieldInputs.series.value = done[this.modalBookId].series;
                 this.ui.fieldInputs.series_index.value = done[this.modalBookId].series_index;
             }
-            this.applyFiltersAndRender();
+            this.applyFilters();
+            this.renderPreservingPosition();
 
             status.textContent = failed.length
                 ? `Updated ${data.updated} of ${results.length}. Failed: ${failed.map((r) => `#${r.book_id} (${r.error})`).join('; ')}`
@@ -2029,7 +2144,8 @@ const App = {
                     box.disabled = true;
                 }
             });
-            this.applyFiltersAndRender();
+            this.applyFilters();
+            this.renderPreservingPosition();
 
             status.textContent = failed.length
                 ? `Updated ${data.updated} of ${results.length}. Failed: ${failed.map((r) => `#${r.book_id} (${r.error})`).join('; ')}`
@@ -2142,6 +2258,10 @@ const App = {
     buildBookCard(book) {
         const el = document.createElement('div');
         el.className = 'book';
+        // Tagged so a cover change can refresh this one card in place. A full
+        // re-render resets the infinite-scroll position and throws the reader
+        // back to the top of the library.
+        el.dataset.bookId = book.id;
         const coverV = this.coverVersion[book.id] || 0;
         const info = this.seriesInfo(book);
         const badge = info
@@ -2501,6 +2621,77 @@ const App = {
     // Point a review row's thumbnail at the freshly written cover. The browser
     // caches /covers/{id}.jpg aggressively, so the version query is what makes
     // the new image actually appear.
+    // Re-render the library but put the reader back where they were.
+    //
+    // For an edit that changes one book, refreshBookCard is better: it touches
+    // nothing else. This is for edits that restructure the view -- applying a
+    // series across several books -- where a re-render is genuinely needed but
+    // being thrown to the top of the library is still not what anyone asked
+    // for. Enough pages are rebuilt to cover what had been scrolled through,
+    // then the scroll offset is restored.
+    renderPreservingPosition() {
+        const y = window.scrollY;
+        const loaded = Math.max(this.currentIndex, this.itemsPerPage);
+        this.render(true);
+        let guard = 0;
+        while (this.currentIndex < loaded
+               && this.currentIndex < this.displayEntries().length
+               && guard < 200) {
+            this.render(false);
+            guard += 1;
+        }
+        window.scrollTo({ top: y, left: 0, behavior: 'auto' });
+    },
+
+    // Rebuild one grid card from the updated book, in place.
+    //
+    // The in-memory book has already been updated, so a full
+    // applyFiltersAndRender() only costs the reader their position: it clears
+    // the library and resets currentIndex to 0, discarding every page they
+    // scrolled through. Replacing the single card keeps the scroll offset and
+    // the loaded pages.
+    //
+    // An edit that moves the book under the active search or sort is left
+    // where it is until the next natural render. Having it vanish from under
+    // the cursor the moment it is saved is worse than having it briefly out of
+    // order.
+    refreshBookCard(bookId) {
+        if (!this.ui.library) {
+            return;
+        }
+        const existing = this.ui.library.querySelector(`.book[data-book-id="${bookId}"]`);
+        if (!existing) {
+            // Not currently on screen -- nothing to update, and nothing to
+            // disturb.
+            return;
+        }
+        const book = (this.filteredBooks || []).find((b) => b.id === bookId)
+            || (this.allBooks || []).find((b) => b.id === bookId);
+        if (!book) {
+            return;
+        }
+        existing.replaceWith(this.buildBookCard(book));
+    },
+
+    // Repoint one grid card's cover at the new image.
+    //
+    // The alternative is render(true), which clears the library and resets
+    // currentIndex to 0 -- so every page the reader had scrolled through is
+    // discarded and they land back at the top. Swapping the one <img> src
+    // leaves the scroll position and the loaded pages exactly as they were.
+    refreshBookCardCover(bookId) {
+        if (!this.ui.library) {
+            return;
+        }
+        const v = this.coverVersion[bookId] || 0;
+        this.ui.library
+            .querySelectorAll(`.book[data-book-id="${bookId}"] img`)
+            .forEach((img) => {
+                img.onerror = () => { img.onerror = null; img.src = App.COVER_PLACEHOLDER; };
+                img.src = `/covers/${bookId}.jpg?v=${v}`;
+            });
+    },
+
     refreshReviewRowCover(bookId) {
         if (!this.ui.reviewList) {
             return;

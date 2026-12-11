@@ -185,8 +185,11 @@ much rather hear about it than have it happen quietly.
   rename. See
   [Keeping in step with an external importer](#keeping-in-step-with-an-external-importer).
 - Authenticated admin editing:
-  - Live EPUB metadata edit/write, as a full replace (`PUT`) or a partial edit
-    (`PATCH`) that only touches the fields you send
+  - Live EPUB metadata edit/write via `PUT` or `PATCH`, both of which touch
+    only the fields you send
+  - Co-authors are shown and editable: the author box holds the whole
+    contributor list, semicolon-separated, and metadata lookups bring across
+    every author the source names rather than just the first
   - Repeated metadata fields are preserved: co-authors and secondary
     identifiers survive an edit to the primary one
   - Every write can be previewed with `"dry_run": true`, and every write
@@ -232,7 +235,7 @@ All configuration is via environment variables.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `BOOK_PATH` | `./books` | Root of the EPUB library. |
-| `DB_PATH` | `./data/gopds.db` | SQLite cache location. Parent directories are created automatically. |
+| `DB_PATH` | `./data/gopds.db` | SQLite cache location. Parent directories are created automatically. **Back up and move the whole `data/` directory, not just the `.db` file** -- see [The data directory](#the-data-directory). |
 | `ADMIN_USERNAME` | `admin` | Admin username. |
 | `ADMIN_PASSWORD` | *(none)* | Required for authenticated features. If empty, all admin endpoints return 401. |
 | `CATEGORY_SOURCE` | `none` | How categories are derived: `path`, `subject`, `auto`, or `none`. See below. |
@@ -307,6 +310,42 @@ Important:
   under the working directory (`/app`), even if `DB_PATH` points elsewhere.
 - If you want EPUB metadata/cover writes, the books volume must be writable too.
 - If `ADMIN_PASSWORD` is empty, admin-protected editing features are unavailable.
+
+## The data directory
+
+`data/` holds two things, and they belong together:
+
+```
+data/gopds.db      the catalogue: book rows, quality scores, review flags,
+                   locks, enrichment proposals
+data/covers/       the cover cache: one extracted JPEG per book id
+```
+
+**Copying or restoring only `gopds.db` produces a library that looks broken and
+is not.** The catalogue is complete, every book is listed and downloadable, but
+the covers are gone -- and because the catalogue says every book has already
+been scanned, an incremental scan skips them all and never re-extracts any
+artwork. On a 3,836-book library this served 70 covers and left the rest blank.
+
+The cache is **derived data**: every cover came out of an EPUB that is still in
+the library. It does not need backing up, and losing it costs only the time to
+rebuild:
+
+```bash
+curl -b cookies .../api/admin/covers/cache          # books / cached / missing
+curl -b cookies -X POST .../api/admin/covers/fill   # extract the missing ones
+```
+
+`covers/fill` touches only books with no cached cover and never overwrites one
+that exists. It writes the cache and never a book, so unlike anything that
+edits a package document it is safe to run whenever. A startup warning now
+reports a cache that has plainly gone missing rather than leaving it to be
+noticed in the interface.
+
+The catalogue is the part worth backing up, and at a few megabytes it is cheap
+to snapshot often. Keep that copy on a different filesystem from the library
+itself -- a backup on the same volume protects against software and not against
+hardware.
 
 ## OPDS Endpoints
 
@@ -542,9 +581,48 @@ curl -X PATCH .../api/books/82/metadata \
   -d '{"subjects":["Science Fiction","Adventure"]}'
 ```
 
-`PUT /api/books/{id}/metadata` is a **full replace**: a field you omit is
-cleared, and `title` is required. Prefer `PATCH` unless you genuinely hold the
-whole record.
+`PUT` and `PATCH /api/books/{id}/metadata` obey one rule: **what you send is
+what may change.**
+
+| what the body does with a field | what happens to it |
+| --- | --- |
+| omits it | left exactly as it is |
+| sends text | that value is written |
+| sends `""` | the element is removed (except `title`, which is refused) |
+| sends a list (`subjects`, `authors`, `identifiers`) | that list replaces the whole set, and may be shorter |
+
+`authors` is how you add, rename or drop a co-author: it is the authoritative
+contributor list. Sending the single `author` field instead rewrites the
+primary `dc:creator` and leaves every other one alone, which is why dropping a
+co-author needs the list. An empty `authors` list is refused rather than
+obeyed -- a book with no author at all is not a state worth reaching.
+
+```bash
+# changes the series; every other field is untouched
+curl -X PUT .../api/books/82/metadata -d '{"series":"Pern","series_index":"1"}'
+
+# prunes three subjects down to one
+curl -X PUT .../api/books/82/metadata -d '{"subjects":["Science Fiction"]}'
+
+# removes the publisher, deliberately
+curl -X PATCH .../api/books/82/metadata -d '{"publisher":""}'
+```
+
+That rule used not to exist. Absent and empty decoded identically, so a caller
+sending only a title and author wiped `dc:description`, `dc:language`,
+`dc:date` and `dc:publisher` with a `200 OK`. Omission cannot destroy anything
+now, on either verb or in the writer underneath them -- an empty field is read
+as "the caller had nothing to say about this", never as "delete it".
+
+A field you **did** send is the only thing that can lose elements, and only
+down to the number of values you sent. Everything else is held to a strict
+no-loss rule by the write guard: a rewrite that would drop an element, strip an
+`opf:` attribute or collapse two values into one on a field you never mentioned
+is refused outright and the file is left untouched. Clearing `publisher` does
+not license losing a `dc:date` in the same write.
+
+`PATCH` is still the better choice when you hold only part of a record: it
+reads the rest back from the file and reports what changed.
 
 ### Repeated fields
 

@@ -71,7 +71,7 @@ type dcElement struct {
 }
 
 func parseDCElements(doc, tag string) []dcElement {
-	re := regexp.MustCompile(fmt.Sprintf(`(?is)<(?:[A-Za-z_][\w.-]*:)?%s\b[^>]*>.*?</(?:[A-Za-z_][\w.-]*:)?%s\s*>`,
+	re := regexp.MustCompile(fmt.Sprintf(`(?is)<(?:[A-Za-z_][\w.-]*:)?%s\b`+openTagAttrs+`>.*?</(?:[A-Za-z_][\w.-]*:)?%s\s*>`,
 		regexp.QuoteMeta(tag), regexp.QuoteMeta(tag)))
 	var out []dcElement
 	for _, m := range re.FindAllString(doc, -1) {
@@ -117,9 +117,17 @@ func PlanMetadataRestore(epubPath, referencePath string) (MetadataRestoration, e
 		// beside the normalised "Ride Proud, Rebel!".
 		deficit := len(refEls) - len(curEls)
 		if deficit > 0 {
-			have := map[string]int{}
+			// Only a value the file no longer holds AT ALL is a loss worth
+			// undoing. Counting copies instead treats "the reference had this
+			// date twice and you have it once" as damage, which it is not:
+			// five books in a 3,840-book library are in exactly that state,
+			// and restoring them would add a redundant element and report it
+			// as five recovered. It would also fight our own writer, which
+			// deliberately drops a repeated value, so a write and a repair
+			// would undo each other forever.
+			have := map[string]struct{}{}
 			for _, e := range curEls {
-				have[e.value]++
+				have[e.value] = struct{}{}
 			}
 			for _, e := range refEls {
 				if deficit == 0 {
@@ -128,16 +136,25 @@ func PlanMetadataRestore(epubPath, referencePath string) (MetadataRestoration, e
 				if e.value == "" {
 					continue
 				}
-				if have[e.value] > 0 {
-					have[e.value]--
+				if _, present := have[e.value]; present {
 					continue
 				}
+				have[e.value] = struct{}{}
 				res.Elements = append(res.Elements, RestoredElement{Tag: tag, Value: e.value})
 				deficit--
 			}
 		}
 		// Which surviving elements lost their attributes? Matched by value, so
 		// an element whose text was legitimately rewritten is never touched.
+		//
+		// The reference's open tag is MERGED into the current one, never
+		// substituted for it. Substituting loses whatever the current element
+		// carries that the reference does not: one real book had
+		// <dc:identifier id="bookid"> in the library and
+		// <dc:identifier opf:scheme="ISBN"> in the backup, and adopting the
+		// backup's tag because it had more attributes destroyed the id that
+		// <package unique-identifier> resolves to. The write guard refused the
+		// result, which is the only reason this was caught.
 		byValue := map[string]string{}
 		for _, e := range refEls {
 			if prev, ok := byValue[e.value]; !ok || attributeCount(e.open) > attributeCount(prev) {
@@ -147,11 +164,26 @@ func PlanMetadataRestore(epubPath, referencePath string) (MetadataRestoration, e
 		for _, e := range curEls {
 			refOpen, ok := byValue[e.value]
 			if !ok || e.value == "" {
+				// The text was legitimately rewritten -- enrichment replaced a
+				// blurb, normalization fixed a title -- so the reference has
+				// nothing to say about this element's VALUE and its semantic
+				// attributes could describe something else entirely. A
+				// namespace declaration is different: it states which
+				// vocabulary the element belongs to, not what it says, and the
+				// old writer dropped those too. Recover only those.
+				if len(curEls) == 1 && len(refEls) == 1 {
+					if merged := mergeOpenTag(e.open, namespaceAttrsOnly(refEls[0].open)); merged != e.open {
+						res.Attributes = append(res.Attributes, RestoredAttributes{
+							Tag: tag, Value: e.value, From: e.open, To: merged,
+						})
+					}
+				}
 				continue
 			}
-			if attributeCount(refOpen) > attributeCount(e.open) {
+			merged := mergeOpenTag(e.open, refOpen)
+			if merged != e.open {
 				res.Attributes = append(res.Attributes, RestoredAttributes{
-					Tag: tag, Value: e.value, From: e.open, To: refOpen,
+					Tag: tag, Value: e.value, From: e.open, To: merged,
 				})
 			}
 		}
@@ -169,6 +201,42 @@ func PlanMetadataRestore(epubPath, referencePath string) (MetadataRestoration, e
 // lose anything -- including the values the file gained after the reference was
 // taken.
 func RestoreMetadataFrom(epubPath, referencePath string) (MetadataRestoration, error) {
+	// Converge inside one call.
+	//
+	// A single pass is usually enough, but on real books it is not always:
+	// restoring an element changes the document the next decision is made
+	// against, and an attribute merge on an element sharing a value with
+	// another is only applied once per pass. Leaving that to the operator --
+	// "run it twice" -- is the kind of detail that gets forgotten and then
+	// looks like the repair silently not working. The bound is small because
+	// anything needing more than a few passes is a bug, not a slow
+	// convergence, and should surface as one.
+	const maxPasses = 4
+	var all MetadataRestoration
+	for pass := 0; pass < maxPasses; pass++ {
+		res, err := restoreMetadataOnce(epubPath, referencePath)
+		if err != nil {
+			return all, err
+		}
+		if !res.Needed() {
+			if pass == 0 {
+				return res, nil
+			}
+			break
+		}
+		all.Path, all.Reference = res.Path, res.Reference
+		all.Elements = append(all.Elements, res.Elements...)
+		all.Attributes = append(all.Attributes, res.Attributes...)
+	}
+	// One more look, so a caller is told if it did not settle.
+	if final, err := PlanMetadataRestore(epubPath, referencePath); err == nil && final.Needed() {
+		all.Note = fmt.Sprintf("did not converge in %d passes; %d element(s) and %d attribute(s) still outstanding",
+			maxPasses, len(final.Elements), len(final.Attributes))
+	}
+	return all, nil
+}
+
+func restoreMetadataOnce(epubPath, referencePath string) (MetadataRestoration, error) {
 	plan, err := PlanMetadataRestore(epubPath, referencePath)
 	if err != nil || !plan.Needed() {
 		return plan, err
@@ -253,4 +321,53 @@ func ReferenceFor(libraryRoot, referenceRoot, epubPath string) (string, bool) {
 		return "", false
 	}
 	return cand, true
+}
+
+var attrPairRe = regexp.MustCompile(`([\w:.-]+)\s*=\s*"([^"]*)"`)
+
+// mergeOpenTag returns cur's open tag with any attribute ref carries and cur
+// lacks added to it.
+//
+// Attributes already on cur always win: the point is to recover what a write
+// stripped, not to adopt the reference's version of an element. Empty-valued
+// attributes are not worth carrying over -- a backup holding opf:event="" adds
+// nothing but noise.
+func mergeOpenTag(cur, ref string) string {
+	have := map[string]bool{}
+	for _, m := range attrPairRe.FindAllStringSubmatch(cur, -1) {
+		have[strings.ToLower(m[1])] = true
+	}
+	var add []string
+	for _, m := range attrPairRe.FindAllStringSubmatch(ref, -1) {
+		name, value := m[1], m[2]
+		if have[strings.ToLower(name)] || strings.TrimSpace(value) == "" {
+			continue
+		}
+		add = append(add, fmt.Sprintf(`%s="%s"`, name, value))
+	}
+	if len(add) == 0 {
+		return cur
+	}
+	// insert before the closing bracket, keeping any self-closing slash
+	closing := ">"
+	body := strings.TrimSuffix(cur, ">")
+	if strings.HasSuffix(body, "/") {
+		body = strings.TrimSuffix(body, "/")
+		closing = "/>"
+	}
+	return strings.TrimRight(body, " ") + " " + strings.Join(add, " ") + closing
+}
+
+// namespaceAttrsOnly keeps just the xmlns declarations from an open tag.
+func namespaceAttrsOnly(open string) string {
+	var keep []string
+	for _, m := range attrPairRe.FindAllStringSubmatch(open, -1) {
+		if name := strings.ToLower(m[1]); name == "xmlns" || strings.HasPrefix(name, "xmlns:") {
+			keep = append(keep, fmt.Sprintf(`%s="%s"`, m[1], m[2]))
+		}
+	}
+	if len(keep) == 0 {
+		return "<x>"
+	}
+	return "<x " + strings.Join(keep, " ") + ">"
 }

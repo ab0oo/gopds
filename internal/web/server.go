@@ -98,30 +98,178 @@ type rebuildStatus struct {
 	Error       string    `json:"error,omitempty"`
 }
 
+// metadataRequest is the body of a PUT.
+//
+// Every field is a pointer so that ABSENT and EMPTY are different things. They
+// used to be the same: a value type decodes a missing key and an explicit ""
+// identically, so the handler could not tell "clear the publisher" from "I did
+// not mention the publisher". A caller sending only title, author and series
+// therefore wiped dc:description, dc:language, dc:date and dc:publisher, and
+// the write guard allowed it because every one of those fields looked
+// deliberately emptied.
+//
+// With pointers the rule is uniform across PUT and PATCH: a field that is not
+// sent is left exactly as it is. Sending a field as "" still clears it, which
+// is what the editor does when you empty a box, so clearing remains possible
+// and is now always deliberate.
 type metadataRequest struct {
-	Title  string `json:"title"`
-	Author string `json:"author"`
+	Title  *string `json:"title"`
+	Author *string `json:"author"`
 	// Authors, when present, is the authoritative contributor list and wins
 	// over Author, so a co-authored book can be edited without flattening it.
-	Authors    []string `json:"authors"`
-	Language   string   `json:"language"`
-	Identifier string   `json:"identifier"`
+	Authors    *[]string `json:"authors"`
+	Language   *string   `json:"language"`
+	Identifier *string   `json:"identifier"`
 	// Identifiers, when present, is the authoritative list and wins over
 	// Identifier.
-	Identifiers []string `json:"identifiers"`
-	Publisher   string   `json:"publisher"`
-	Date        string   `json:"date"`
-	Description string   `json:"description"`
-	Subjects    []string `json:"subjects"`
-	Series      string   `json:"series"`
-	SeriesIndex string   `json:"series_index"`
+	Identifiers *[]string `json:"identifiers"`
+	Publisher   *string   `json:"publisher"`
+	Date        *string   `json:"date"`
+	Description *string   `json:"description"`
+	Subjects    *[]string `json:"subjects"`
+	Series      *string   `json:"series"`
+	SeriesIndex *string   `json:"series_index"`
 	// DryRun resolves and reports the write without touching the file.
 	DryRun bool `json:"dry_run"`
 }
 
+// sentOr returns the caller's value when the field was present, and the
+// fallback when it was not.
+func sentOr(sent *string, fallback string) string {
+	if sent == nil {
+		return fallback
+	}
+	return strings.TrimSpace(*sent)
+}
+
+// sentListOr is sentOr for repeated fields.
+func sentListOr(sent *[]string, fallback []string) []string {
+	if sent == nil {
+		return fallback
+	}
+	return trimAll(*sent)
+}
+
+// sentList returns the list only if the caller sent one. For dc:creator and
+// dc:identifier that is the right default: a nil list routes the write through
+// the single-value path, which edits the primary element and leaves every
+// other one untouched. Nothing is lost by it -- an unmentioned element is no
+// longer removable by any path.
+// applyPrimaryIdentifierEdit names the element a single-field identifier edit
+// should land on, so it changes the one that held the old value rather than
+// whichever happens to be first. 2,008 books in a 3,839-book library declare
+// more than one dc:identifier.
+//
+// It used to rebuild the whole list from live.Identifiers and hand that to the
+// writer. That list is DEDUPED -- reading collapses equal values -- so on a
+// book whose elements repeat a value it was shorter than the element count and
+// the write pruned one. 640 books are in that state, 16.7% of the library, and
+// every single-field identifier edit on them was refused. Naming the old value
+// instead cannot change the count.
+func applyPrimaryIdentifierEdit(want *scanner.MetadataUpdate, live *scanner.EPUBMetadata, sentSingle, sentList bool) {
+	if sentList || !sentSingle || len(live.Identifiers) < 2 {
+		return
+	}
+	if strings.TrimSpace(want.Identifier) == strings.TrimSpace(live.Identifier) {
+		return
+	}
+	want.ReplaceIdentifierValue = strings.TrimSpace(live.Identifier)
+}
+
+// identifierAlreadyPresent reports why a single-field identifier edit cannot be
+// carried out, when the value asked for is already on the book under another
+// scheme. Writing it would leave two elements holding one value and destroy
+// the other -- so the request is refused with the reason rather than with a
+// generic failure the caller cannot act on.
+func identifierAlreadyPresent(live *scanner.EPUBMetadata, want scanner.MetadataUpdate, sentSingle, sentList bool) string {
+	if sentList || !sentSingle || want.ReplaceIdentifierValue == "" {
+		return ""
+	}
+	target := strings.TrimSpace(want.Identifier)
+	for _, existing := range live.Identifiers {
+		if strings.TrimSpace(existing) == target && target != want.ReplaceIdentifierValue {
+			return "identifier " + target + " is already on this book under another scheme; " +
+				"edit that element instead, or send the whole identifiers list to say what the set should be"
+		}
+	}
+	return ""
+}
+
+func sentList(sent *[]string) []string {
+	if sent == nil {
+		return nil
+	}
+	return trimAll(*sent)
+}
+
+// declaredRemovals names the fields a request authorises the writer to take
+// elements away from, and how many values it expects to be left.
+//
+// Only two kinds of field qualify: one sent as "" (the caller is emptying it,
+// floor 0) and a repeated field sent as a list (the caller is replacing the
+// whole set, floor len). A field sent with ordinary text removes nothing, so
+// it is left out and keeps the guard's full no-loss protection; a field not
+// sent at all is not the caller's business and is likewise absent.
+//
+// The old version of this inferred the list from which fields arrived empty,
+// and that inference was the bug: on a partial request everything unmentioned
+// looked deliberately cleared, so the guard stood down exactly where it was
+// needed and four fields were destroyed on real books.
+func declaredRemovals(singles map[string]*string, lists map[string]*[]string) map[string]int {
+	declared := map[string]int{}
+	for tag, sent := range singles {
+		if sent != nil && strings.TrimSpace(*sent) == "" {
+			declared[tag] = 0
+		}
+	}
+	for tag, sent := range lists {
+		if sent != nil {
+			declared[tag] = len(trimAll(*sent))
+		}
+	}
+	return declared
+}
+
+func (r metadataRequest) declaredRemovals() map[string]int {
+	return declaredRemovals(
+		map[string]*string{
+			"title":       r.Title,
+			"language":    r.Language,
+			"publisher":   r.Publisher,
+			"date":        r.Date,
+			"description": r.Description,
+		},
+		map[string]*[]string{
+			"subject":    r.Subjects,
+			"creator":    r.Authors,
+			"identifier": r.Identifiers,
+		},
+	)
+}
+
+// The patch request answers the same question, so both verbs obey one rule:
+// what you send is what may change.
+func (r metadataPatchRequest) declaredRemovals() map[string]int {
+	return declaredRemovals(
+		map[string]*string{
+			"title":       r.Title,
+			"language":    r.Language,
+			"publisher":   r.Publisher,
+			"date":        r.Date,
+			"description": r.Description,
+		},
+		map[string]*[]string{
+			"subject":    r.Subjects,
+			"creator":    r.Authors,
+			"identifier": r.Identifiers,
+		},
+	)
+}
+
 // metadataPatchRequest addresses individual fields. A nil pointer means "leave
-// this alone", which is what makes a partial edit safe: PUT is a full replace,
-// so a caller that omits a field blanks it.
+// this alone". Both verbs decode that way now; PATCH keeps its own type
+// because it reports what changed and reads the rest of the record back from
+// the file.
 type metadataPatchRequest struct {
 	Title       *string   `json:"title"`
 	Author      *string   `json:"author"`
@@ -139,9 +287,18 @@ type metadataPatchRequest struct {
 }
 
 type metadataCandidate struct {
-	Source      string   `json:"source"`
-	Title       string   `json:"title"`
-	Author      string   `json:"author"`
+	Source string `json:"source"`
+	Title  string `json:"title"`
+	// Author is the first contributor, kept for callers that only want one.
+	Author string `json:"author"`
+	// Authors is every contributor the source named, in its order.
+	//
+	// Both upstreams answer with a list and this used to keep element zero
+	// and discard the rest without a word: OpenLibrary returns
+	// ["Arthur C. Clarke", "Frederik Pohl"] for The Last Theorem, and the
+	// screen showed one author as though that were the answer. 588 books in
+	// a 3,836-book library have co-authors to lose this way.
+	Authors     []string `json:"authors"`
 	Language    string   `json:"language"`
 	Identifier  string   `json:"identifier"`
 	Publisher   string   `json:"publisher"`
@@ -167,6 +324,7 @@ type coverCandidate struct {
 	Width      int    `json:"width"`
 	Height     int    `json:"height"`
 	IsCurrent  bool   `json:"is_current"`
+	Declared   bool   `json:"declared"`
 	PreviewURL string `json:"preview_url"`
 	Source     string `json:"source"`
 	Remote     bool   `json:"remote"`
@@ -331,6 +489,8 @@ func (s *Server) Router() http.Handler {
 	r.Post("/api/admin/rescan", s.requireAuth(s.HandleRescanLibrary))
 	r.Post("/api/admin/index", s.requireAuth(s.HandleIndexPaths))
 	r.Post("/api/admin/restore-metadata", s.requireAuth(s.HandleRestoreMetadata))
+	r.Post("/api/admin/covers/fill", s.requireAuth(s.HandleFillCovers))
+	r.Get("/api/admin/covers/cache", s.requireAuth(s.HandleCoverCacheState))
 	// Token-authenticated: a webhook cannot hold a session cookie.
 	r.Post(importerWebhookPath, s.HandleImporterWebhook)
 	r.Get("/api/admin/rebuild/status", s.requireAuth(s.HandleRebuildStatus))
@@ -1143,6 +1303,7 @@ func (s *Server) searchOpenLibrary(client *http.Client, q string, limit int) ([]
 			Source:      "openlibrary:search",
 			Title:       strings.TrimSpace(d.Title),
 			Author:      firstNonEmpty(d.AuthorName),
+			Authors:     uniqueClean(d.AuthorName),
 			Language:    firstLanguageCode(d.Language),
 			Identifier:  normalizeISBN(firstNonEmpty(d.ISBN)),
 			Publisher:   firstNonEmpty(d.Publisher),
@@ -1183,9 +1344,13 @@ func (s *Server) fetchOpenLibraryByISBN(client *http.Client, isbn string) (*meta
 	}
 
 	candidate := &metadataCandidate{
-		Source:      "openlibrary:isbn",
-		Title:       strings.TrimSpace(edition.Title),
-		Author:      strings.TrimSpace(edition.ByStatement),
+		Source: "openlibrary:isbn",
+		Title:  strings.TrimSpace(edition.Title),
+		Author: strings.TrimSpace(edition.ByStatement),
+		// by_statement is prose ("Arthur C. Clarke and Frederik Pohl"), not a
+		// list, so there is no reliable split to make here. The work lookup
+		// below fills the list when it can.
+		Authors:     nil,
 		Language:    languageFromEdition(edition.Languages),
 		Identifier:  pickISBN(edition.ISBN13, edition.ISBN10, isbn),
 		Publisher:   firstNonEmpty(edition.Publishers),
@@ -1272,6 +1437,7 @@ func (s *Server) fetchGoogleBooks(client *http.Client, query string, maxResults 
 			Source:      source,
 			Title:       strings.TrimSpace(item.VolumeInfo.Title),
 			Author:      firstNonEmpty(item.VolumeInfo.Authors),
+			Authors:     uniqueClean(item.VolumeInfo.Authors),
 			Language:    strings.TrimSpace(item.VolumeInfo.Language),
 			Identifier:  identifier,
 			Publisher:   strings.TrimSpace(item.VolumeInfo.Publisher),
@@ -1400,6 +1566,14 @@ func mergeCandidates(base, incoming metadataCandidate) metadataCandidate {
 	if strings.TrimSpace(base.Author) == "" {
 		base.Author = incoming.Author
 	}
+	if len(base.Authors) < 2 && len(incoming.Authors) > len(base.Authors) {
+		// The richer contributor list wins. A merge that kept a one-name list
+		// over a two-name one would reintroduce exactly the loss this is for.
+		base.Authors = incoming.Authors
+		if strings.TrimSpace(base.Author) == "" {
+			base.Author = firstNonEmpty(incoming.Authors)
+		}
+	}
 	if strings.TrimSpace(base.Title) == "" {
 		base.Title = incoming.Title
 	}
@@ -1522,26 +1696,47 @@ func (s *Server) HandleUpdateMetadata(w http.ResponseWriter, r *http.Request) {
 	}
 
 	live := liveMetadataOf(bookPath)
+	// A field the caller did not send falls back to what the file already
+	// holds, so an omission cannot destroy anything.
 	want := scanner.MetadataUpdate{
-		Title:       strings.TrimSpace(req.Title),
-		Creator:     strings.TrimSpace(req.Author),
-		Creators:    trimAll(req.Authors),
-		Language:    strings.TrimSpace(req.Language),
-		Identifier:  strings.TrimSpace(req.Identifier),
-		Identifiers: trimAll(req.Identifiers),
-		Publisher:   strings.TrimSpace(req.Publisher),
-		Date:        strings.TrimSpace(req.Date),
-		Description: strings.TrimSpace(req.Description),
-		Subjects:    trimAll(req.Subjects),
-		Series:      strings.TrimSpace(req.Series),
-		SeriesIndex: strings.TrimSpace(req.SeriesIndex),
+		Title:   sentOr(req.Title, live.Title),
+		Creator: sentOr(req.Author, live.Author),
+		// Only when the caller sends the whole list. Handing back the live
+		// list instead would outvote an edit to the single `author` field --
+		// the list wins in the writer -- so renaming the primary author of a
+		// co-authored book returned 200 OK and changed nothing. 588 books in
+		// a 3,836-book library declare two or more dc:creator. With this nil,
+		// the single-value path rewrites the primary element and leaves the
+		// co-authors, and their attributes, exactly where they are.
+		Creators:    sentList(req.Authors),
+		Language:    sentOr(req.Language, live.Language),
+		Identifier:  sentOr(req.Identifier, live.Identifier),
+		Identifiers: sentList(req.Identifiers),
+		Publisher:   sentOr(req.Publisher, live.Publisher),
+		Date:        sentOr(req.Date, live.Date),
+		Description: sentOr(req.Description, live.Description),
+		// Only when the caller sends them. Reading subjects back from the
+		// file and handing them to the writer prunes whatever the read
+		// collapsed: extraction dedupes, so a book declaring "Science
+		// fiction" twice came back with six values for seven elements and the
+		// write was refused for dropping one. Nothing is lost by leaving this
+		// nil -- an unmentioned field is no longer removable by any path.
+		Subjects:    sentList(req.Subjects),
+		Series:      sentOr(req.Series, live.Series),
+		SeriesIndex: sentOr(req.SeriesIndex, live.SeriesIndex),
+		// Only the fields the caller actually sent may lose elements.
+		DeclaredTags: req.declaredRemovals(),
+	}
+	applyPrimaryIdentifierEdit(&want, live, req.Identifier != nil, req.Identifiers != nil)
+	if msg := identifierAlreadyPresent(live, want, req.Identifier != nil, req.Identifiers != nil); msg != "" {
+		http.Error(w, msg, http.StatusBadRequest)
+		return
 	}
 	s.writeMetadata(w, book, bookPath, live, want, req.DryRun)
 }
 
 // HandlePatchMetadata edits only the fields present in the body, reading the
-// rest back from the file. PUT is a full replace, so a caller that forgets a
-// field erases it; PATCH makes that mistake unreachable.
+// rest back from the file and reporting what moved.
 func (s *Server) HandlePatchMetadata(w http.ResponseWriter, r *http.Request) {
 	book, bookPath, ok := s.bookAndPath(w, r)
 	if !ok {
@@ -1563,7 +1758,8 @@ func (s *Server) HandlePatchMetadata(w http.ResponseWriter, r *http.Request) {
 		Publisher:   live.Publisher,
 		Date:        live.Date,
 		Description: live.Description,
-		Subjects:    live.Subjects,
+		// Subjects deliberately absent: see the PUT handler. It is set below
+		// only when the body carried one.
 		Series:      live.Series,
 		SeriesIndex: live.SeriesIndex,
 	}
@@ -1614,6 +1810,14 @@ func (s *Server) HandlePatchMetadata(w http.ResponseWriter, r *http.Request) {
 	if req.SeriesIndex != nil {
 		want.SeriesIndex = strings.TrimSpace(*req.SeriesIndex)
 	}
+	// PATCH reads the rest of the record back from the file, so the only
+	// fields it may shorten are the ones in the body.
+	want.DeclaredTags = req.declaredRemovals()
+	applyPrimaryIdentifierEdit(&want, live, req.Identifier != nil, req.Identifiers != nil)
+	if msg := identifierAlreadyPresent(live, want, req.Identifier != nil, req.Identifiers != nil); msg != "" {
+		http.Error(w, msg, http.StatusBadRequest)
+		return
+	}
 
 	s.writeMetadata(w, book, bookPath, live, want, req.DryRun)
 }
@@ -1631,6 +1835,19 @@ func (s *Server) writeMetadata(w http.ResponseWriter, book *database.Book, bookP
 
 	meta, err := s.commitMetadata(book, bookPath, intent)
 	if err != nil {
+		if errors.Is(err, errScanRunning) {
+			w.Header().Set("Retry-After", "60")
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		// The file changed and the cache did not. Reporting this as a plain
+		// failure would be false: the caller's edit is in the EPUB.
+		var stale cacheStaleError
+		if errors.As(err, &stale) {
+			log.Printf("metadata written but cache stale for %s: %v", bookPath, err)
+			http.Error(w, stale.Error(), http.StatusInternalServerError)
+			return
+		}
 		if errors.Is(err, os.ErrPermission) {
 			http.Error(w, "Write permission denied for EPUB file", http.StatusForbidden)
 			return
@@ -1712,6 +1929,13 @@ func (s *Server) HandleCoverCandidates(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Which candidate is on screen right now is a fact, not a guess: compare
+	// each image with the cover actually being served. When nothing matches --
+	// the cover came from a sibling file or an online source, or was never
+	// extracted -- every candidate reports false, and the editor says so
+	// rather than checking the first radio button.
+	cachedDigest, haveCached := scanner.CachedCoverDigest(book.ID)
+
 	out := make([]coverCandidate, 0, len(options))
 	for _, c := range options {
 		key := encodeCoverKey(c.ZipPath)
@@ -1721,7 +1945,8 @@ func (s *Server) HandleCoverCandidates(w http.ResponseWriter, r *http.Request) {
 			MediaType:  c.MediaType,
 			Width:      c.Width,
 			Height:     c.Height,
-			IsCurrent:  c.IsCurrent,
+			IsCurrent:  haveCached && c.Digest == cachedDigest,
+			Declared:   c.Declared,
 			PreviewURL: fmt.Sprintf("/api/books/%d/covers/candidates/%s", book.ID, url.PathEscape(key)),
 			Source:     "epub",
 			Remote:     false,

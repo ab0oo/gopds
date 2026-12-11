@@ -135,7 +135,16 @@ func RepairEPUB(epubPath string) (EPUBRepair, error) {
 	if err := tempFile.Close(); err != nil {
 		return plan, err
 	}
-	if err := assertNoRewriteRegression(epubPath, tempPath, nil); err != nil {
+	// The repair rewrote precisely the entries it built replacements for, plus
+	// the mimetype it rewrites to satisfy OCF.
+	repaired := map[string]bool{"mimetype": true}
+	for name := range contents {
+		repaired[name] = true
+	}
+	if err := assertNoRewriteRegression(epubPath, tempPath, WriteIntent{
+		Entries: repaired,
+		Reason:  "repair",
+	}); err != nil {
 		return plan, err
 	}
 	if err := preserveFileMode(epubPath, tempPath); err != nil {

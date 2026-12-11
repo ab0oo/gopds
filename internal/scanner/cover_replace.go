@@ -121,7 +121,12 @@ func ReplaceCoverImageInPlace(epubPath string, imageBytes []byte) (string, error
 		return "", err
 	}
 
-	if err := assertNoRewriteRegression(epubPath, tempPath, nil); err != nil {
+	// Replacing a cover in place rewrites one image entry and nothing else --
+	// not even the package document, since the href does not move.
+	if err := assertNoRewriteRegression(epubPath, tempPath, WriteIntent{
+		Entries: baseNames(entry.Name),
+		Reason:  "cover replaced in place",
+	}); err != nil {
 		return "", err
 	}
 	if err := preserveFileMode(epubPath, tempPath); err != nil {
@@ -322,7 +327,12 @@ func AddCoverImage(epubPath string, imageBytes []byte) error {
 	if err := tempFile.Close(); err != nil {
 		return err
 	}
-	if err := assertNoRewriteRegression(epubPath, tempPath, nil); err != nil {
+	// Adding a cover writes the new image entry and the package document that
+	// has to declare it.
+	if err := assertNoRewriteRegression(epubPath, tempPath, WriteIntent{
+		Entries: baseNames(opfPath, entryName),
+		Reason:  "cover added",
+	}); err != nil {
 		return err
 	}
 	if err := preserveFileMode(epubPath, tempPath); err != nil {

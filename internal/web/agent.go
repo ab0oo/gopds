@@ -107,11 +107,14 @@ type enrichApplyRequest struct {
 }
 
 type enrichApplyResult struct {
-	BookID  int               `json:"book_id"`
-	Title   string            `json:"title"`
-	Written []string          `json:"written"`
-	Report  map[string]string `json:"report,omitempty"`
-	Error   string            `json:"error,omitempty"`
+	BookID int    `json:"book_id"`
+	Title  string `json:"title"`
+	// Written names the fields actually committed to the file. A dry run
+	// fills WouldWrite instead, so the two can never be confused.
+	Written    []string          `json:"written"`
+	WouldWrite []string          `json:"would_write,omitempty"`
+	Report     map[string]string `json:"report,omitempty"`
+	Error      string            `json:"error,omitempty"`
 }
 
 // HandleEnrichApply writes stored proposals into the EPUB files.
@@ -215,7 +218,8 @@ func (s *Server) applyProposalsToBook(sel proposalSelector, dryRun bool) enrichA
 		Publisher:   live.Publisher,
 		Date:        live.Date,
 		Description: live.Description,
-		Subjects:    live.Subjects,
+		// Subjects only if a proposal below supplies them. Handing back the
+		// list read from the file prunes what the read deduped.
 		Series:      live.Series,
 		SeriesIndex: live.SeriesIndex,
 	}
@@ -289,7 +293,15 @@ func (s *Server) applyProposalsToBook(sel proposalSelector, dryRun bool) enrichA
 			continue
 		}
 		applied = append(applied, p.Field)
-		out.Report[p.Field] = "applied"
+		// Said in the past tense only when it happened. A dry run that
+		// reports "applied" and writes nothing is the same lie the cover
+		// filler used to tell, and it is the kind this project can least
+		// afford.
+		if dryRun {
+			out.Report[p.Field] = "would apply"
+		} else {
+			out.Report[p.Field] = "applied"
+		}
 	}
 
 	if len(applied) == 0 {
@@ -305,7 +317,7 @@ func (s *Server) applyProposalsToBook(sel proposalSelector, dryRun bool) enrichA
 		return out
 	}
 	if dryRun {
-		out.Written = applied
+		out.WouldWrite = applied
 		return out
 	}
 	if _, err := s.commitMetadata(book, bookPath, intent); err != nil {
@@ -364,6 +376,14 @@ func (s *Server) HandleCapabilities(w http.ResponseWriter, r *http.Request) {
 		{Method: "POST", Path: "/api/admin/index", Writes: []string{"db:books", "db:book_enrichment", "cache:data/covers"},
 			BulkSafe: true,
 			Notes:    "Re-reads named books instead of walking the library: {\"paths\":[...]}. Forces by default, since a rename leaves mod_time untouched. Paths from another application's mount point are resolved against this library. A path whose file is gone removes its row; a rename reported as old+new keeps the book's id. 409s while a library scan holds the database writer. At most " + strconv.Itoa(scanner.MaxIndexPaths) + " paths per call."},
+		{Method: "POST", Path: "/api/admin/covers/fill", Writes: []string{"cache:data/covers"},
+			BulkSafe: true,
+			Notes:    "Extracts artwork for books that have no cached cover, leaving every existing cached cover alone. Writes only the derived cache, never a book, so it cannot damage the library. The cache lives beside the database: an install moved or restored with only the .db file serves a full catalogue with almost no artwork, and this refills it without re-reading every book. Runs for real by default -- there is nothing to preview."},
+		{Method: "GET", Path: "/api/admin/covers/cache", Writes: nil,
+			Notes: "How complete the cover cache is: books, cached, missing."},
+		{Method: "POST", Path: "/api/admin/restore-metadata", Writes: []string{"epub:metadata"},
+			DryRun: true,
+			Notes:  "Puts back Dublin Core elements and attributes that releases up to v0.1.0 deleted, taking them from a reference copy of each book. Requires METADATA_REFERENCE_ROOT and refuses everything while that is unset -- the lost values are not in the file, and not in this database either, which only ever stored the first element of each field. Only ADDS: a normalised title, canonicalised author or enriched description is intended work and is left alone, because restoration is keyed on an element count that fell rather than on a value having changed. dry_run defaults to TRUE. Idempotent, and subject to the same no-regression guard as any other write. 409s during a library scan."},
 		{Method: "POST", Path: "/api/admin/webhook/importer", Writes: []string{"db:books", "db:book_enrichment", "db:enrich_proposals", "cache:data/covers", "epub:metadata", "epub:cover", "file:cover.jpg"},
 			BulkSafe: true,
 			Notes:    "Webhook endpoint for an external importer (Readarr, Chaptarr). Authenticated by WEBHOOK_TOKEN via X-Webhook-Token or ?token=, not a session; refuses everything when that is unset. Extracts book-file paths from the payload and indexes them like /api/admin/index. Import and upgrade events also queue background curation (unless WEBHOOK_CURATE=off): an exact upstream match fills empty metadata fields in the EPUB, held for review on a language mismatch without an agreeing ISBN; a cover flagged missing/thin/bad is replaced from an ISBN lookup. Locked books are skipped. Queued ids are returned as curation_queued."},

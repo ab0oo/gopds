@@ -135,3 +135,59 @@ func (s *Server) HandleRestoreMetadata(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
 }
+
+// HandleFillCovers rebuilds cached covers for books that have none.
+//
+// The cover cache is derived from the EPUBs, so this writes nothing to the
+// library and cannot damage it. It exists because the cache was previously
+// only written by the indexer: a cache that went missing could only be refilled
+// by re-reading the entire library, and until then the catalogue looked broken
+// while being intact.
+func (s *Server) HandleFillCovers(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Limit  int   `json:"limit"`
+		DryRun *bool `json:"dry_run"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&req)
+	}
+	// Unlike the metadata repair, this defaults to actually running: it reads
+	// books and writes a derived cache, so there is nothing to preview and
+	// nothing it can harm.
+	dry := false
+	if req.DryRun != nil {
+		dry = *req.DryRun
+	}
+
+	s.rebuildMu.Lock()
+	running := s.rebuildState.Running
+	s.rebuildMu.Unlock()
+	if running {
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "a library scan is running", http.StatusConflict)
+		return
+	}
+
+	res, err := scanner.FillMissingCovers(s.db, req.Limit, dry)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !dry {
+		log.Printf("[covers] fill: %d of %d missing; filled %d, no artwork %d, failed %d",
+			res.Missing, res.Books, res.Filled, res.NoArtwork, res.Failed)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(res)
+}
+
+// HandleCoverCacheState reports how complete the cover cache is.
+func (s *Server) HandleCoverCacheState(w http.ResponseWriter, r *http.Request) {
+	state, _, err := scanner.InspectCoverCache(s.db)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(state)
+}

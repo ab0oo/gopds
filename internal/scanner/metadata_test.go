@@ -514,7 +514,7 @@ func TestSetSingleTagKeepsAttributesAndPosition(t *testing.T) {
 </metadata>`
 
 	// Same value back again: must be a no-op.
-	out, changed := setSingleTag([]byte(opf), "title", "Dinosaur Planet Survivors", false)
+	out, changed := setSingleTag([]byte(opf), "title", "Dinosaur Planet Survivors", false, false)
 	if changed {
 		t.Error("rewriting an unchanged title reported a change")
 	}
@@ -523,7 +523,7 @@ func TestSetSingleTagKeepsAttributesAndPosition(t *testing.T) {
 	}
 
 	// A genuine change keeps the id and the element's position.
-	out2, changed2 := setSingleTag([]byte(opf), "title", "Dinosaur Planet", false)
+	out2, changed2 := setSingleTag([]byte(opf), "title", "Dinosaur Planet", false, false)
 	if !changed2 {
 		t.Error("a real change reported no change")
 	}
@@ -588,7 +588,7 @@ func TestSetSingleTagKeepsEPUB3Subtitle(t *testing.T) {
 <meta refines="#subtitle" property="title-type">subtitle</meta>
 </metadata>`
 
-	out, _ := setSingleTag([]byte(opf), "title", "The Golden Enclaves Revised", false)
+	out, _ := setSingleTag([]byte(opf), "title", "The Golden Enclaves Revised", false, false)
 	got := string(out)
 	if n := strings.Count(got, "<dc:title"); n != 2 {
 		t.Errorf("title count %d, want 2 (subtitle must survive):\n%s", n, got)
@@ -612,16 +612,18 @@ func buildEPUBWithOPF(t *testing.T, dir, name, opf string) string {
 		t.Fatal(err)
 	}
 	zw := zip.NewWriter(f)
-	for n, body := range map[string]string{
-		"mimetype":               "application/epub+zip",
-		"META-INF/container.xml": `<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>`,
-		"content.opf":            opf,
+	// mimetype must come first, as OCF requires -- a map here made the order
+	// random, and the invariance check rightly refused the result.
+	for _, e := range []struct{ name, body string }{
+		{"mimetype", "application/epub+zip"},
+		{"META-INF/container.xml", `<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>`},
+		{"content.opf", opf},
 	} {
-		w, err := zw.Create(n)
+		w, err := zw.Create(e.name)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := w.Write([]byte(body)); err != nil {
+		if _, err := w.Write([]byte(e.body)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -690,7 +692,7 @@ func TestAssertNoRewriteRegressionRefusesRealDamage(t *testing.T) {
 			dir := t.TempDir()
 			orig := buildEPUBWithOPF(t, dir, "orig.epub", richOPF)
 			bad := buildEPUBWithOPF(t, dir, "bad.epub", c.damaged)
-			err := assertNoRewriteRegression(orig, bad, nil)
+			err := assertNoRewriteRegression(orig, bad, OPFOnly("content.opf", nil, "test"))
 			if err == nil {
 				t.Fatalf("guard allowed the write; expected it to refuse (%s)", c.want)
 			}
@@ -710,11 +712,11 @@ func TestAssertNoRewriteRegressionRefusesMalformedXML(t *testing.T) {
 	bad := strings.Replace(good, `<item id="a" href="a.jpg" media-type="image/jpeg">`, "", 1)
 	before := buildEPUBWithOPF(t, dir, "before.epub", good)
 	after := buildEPUBWithOPF(t, dir, "after.epub", bad)
-	if err := assertNoRewriteRegression(before, after, nil); err == nil || !strings.Contains(err.Error(), "well-formed") {
+	if err := assertNoRewriteRegression(before, after, OPFOnly("content.opf", nil, "test")); err == nil || !strings.Contains(err.Error(), "well-formed") {
 		t.Fatalf("err = %v, want a well-formedness refusal", err)
 	}
 	// An original that was already malformed is no baseline to hold to.
-	if err := assertNoRewriteRegression(after, after, nil); err != nil {
+	if err := assertNoRewriteRegression(after, after, OPFOnly("content.opf", nil, "test")); err != nil {
 		t.Errorf("pre-existing malformation refused: %v", err)
 	}
 }
@@ -735,7 +737,7 @@ func TestAssertNoRewriteRegressionAllowsGoodWrites(t *testing.T) {
 			dir := t.TempDir()
 			orig := buildEPUBWithOPF(t, dir, "orig.epub", richOPF)
 			good := buildEPUBWithOPF(t, dir, "good.epub", c.after)
-			if err := assertNoRewriteRegression(orig, good, nil); err != nil {
+			if err := assertNoRewriteRegression(orig, good, OPFOnly("content.opf", nil, "test")); err != nil {
 				t.Errorf("guard blocked a legitimate write: %v", err)
 			}
 		})
@@ -756,7 +758,7 @@ func TestAssertNoRewriteRegressionToleratesPreExistingDamage(t *testing.T) {
 	after := strings.Replace(alreadyBroken, "</metadata>",
 		"<dc:subject>Thriller</dc:subject></metadata>", 1)
 	good := buildEPUBWithOPF(t, dir, "good.epub", after)
-	if err := assertNoRewriteRegression(orig, good, nil); err != nil {
+	if err := assertNoRewriteRegression(orig, good, OPFOnly("content.opf", nil, "test")); err != nil {
 		t.Errorf("guard refused an edit to an already-broken book: %v", err)
 	}
 }
@@ -769,7 +771,7 @@ func TestAssertNoRewriteRegressionRefusesUnreadableRewrite(t *testing.T) {
 	if err := os.WriteFile(junk, []byte("not a zip at all"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := assertNoRewriteRegression(orig, junk, nil); err == nil {
+	if err := assertNoRewriteRegression(orig, junk, OPFOnly("content.opf", nil, "test")); err == nil {
 		t.Error("guard allowed an unreadable rewrite to replace a good file")
 	}
 }
@@ -1003,7 +1005,7 @@ func TestGuardCoversEveryFieldAWriteCanTouch(t *testing.T) {
 			dir := t.TempDir()
 			orig := buildEPUBWithOPF(t, dir, "orig.epub", rich)
 			bad := buildEPUBWithOPF(t, dir, "bad.epub", strings.Replace(rich, c.remove, "", 1))
-			err := assertNoRewriteRegression(orig, bad, nil)
+			err := assertNoRewriteRegression(orig, bad, OPFOnly("content.opf", nil, "test"))
 			if err == nil {
 				t.Fatalf("guard allowed %s to be deleted", c.want)
 			}
@@ -1028,7 +1030,7 @@ func TestGuardCatchesAValueLostWithoutACountChange(t *testing.T) {
 	dir := t.TempDir()
 	o := buildEPUBWithOPF(t, dir, "o.epub", before)
 	b := buildEPUBWithOPF(t, dir, "b.epub", after)
-	err := assertNoRewriteRegression(o, b, nil)
+	err := assertNoRewriteRegression(o, b, OPFOnly("content.opf", nil, "test"))
 	if err == nil {
 		t.Fatal("guard allowed a value to vanish while the count stayed the same")
 	}
@@ -1054,7 +1056,7 @@ func TestGuardStillAllowsIntendedWrites(t *testing.T) {
 			dir := t.TempDir()
 			o := buildEPUBWithOPF(t, dir, "o.epub", before)
 			a := buildEPUBWithOPF(t, dir, "a.epub", c.after)
-			if err := assertNoRewriteRegression(o, a, nil); err != nil {
+			if err := assertNoRewriteRegression(o, a, OPFOnly("content.opf", nil, "test")); err != nil {
 				t.Errorf("guard blocked an intended write: %v", err)
 			}
 		})

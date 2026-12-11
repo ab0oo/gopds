@@ -32,13 +32,100 @@ jobs:
         run: go vet ./...
 
       - name: Test
-        run: go test ./...
+        run: go test ./... -count=1
+
+  # The write gate, as its own job so a failure is unmistakable in the PR
+  # checks rather than one line inside a long test log.
+  #
+  # Releases of this project damaged users' EPUBs repeatedly. Each fix was
+  # correct and each was followed by another release that damaged something
+  # else, because what got tested was always the bug just found rather than
+  # the property that mattered. These are the tests of that property.
+  write-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      # Every package-document shape found in a real 3,836-book library,
+      # through every write path. A write must either leave the file
+      # byte-identical or change it without losing any Dublin Core element,
+      # attribute or distinct value -- and must still ACCEPT every shape,
+      # because a writer that refuses real books damages nothing and is also
+      # useless.
+      - name: Corpus invariance and acceptance
+        run: go test ./internal/scanner/ -count=1 -v -run TestCorpus
+
+      # Protects the gate from being quietly removed or narrowed: that the
+      # write paths still CALL the guard, that it still covers the whole
+      # Dublin Core set rather than a shortlist, and that the corpus still
+      # holds the awkward shapes. Each has been verified to fail when its
+      # subject is broken.
+      - name: Gate has not been weakened
+        run: go test ./internal/scanner/ -count=1 -v -run 'TestWritePathIsWiredToTheGuard|TestGuardCoversTheWholeDublinCoreSet|TestCorpusStillCoversTheAwkwardShapes|TestEveryCheckIsInForceForEveryTag'
+
+      # What a caller may and may not take away. A write removes an element
+      # only where the request said so, never below the number of values it
+      # asked for, and never by stripping attributes or collapsing two values
+      # into one. The tag list was pinned before these existed and the checks
+      # themselves were not, which is how a change that exempted declared
+      # fields from two of the three passed a green build.
+      - name: Declarations cannot exceed what was asked for
+        run: go test ./internal/scanner/ ./internal/web/ -count=1 -v -run 'Declar|TestAWriterGivenEmptyFieldsLeavesThemAlone|TestASubjectEditKeepsTheAttributesOfSurvivingSubjects|TestPartialPut|TestExplicitEmptyStillClears|TestWritingTheAuthorList|TestRenamingThePrimaryAuthor'
+
+      # The metadata writers, the no-regression guard and the restore path.
+      - name: Write path and repair suites
+        run: go test ./internal/scanner/ ./internal/normalize/ -count=1 -run 'Guard|Rewrite|Restore|Invariance|Repair|SetSingleTag|SetPrimaryTag|Metadata'
+
+      - name: Race detector on the write paths
+        run: go test ./internal/scanner/ -count=1 -race -run 'TestCorpus|Guard|Restore'
+
+      # NOT RUNNABLE HERE, AND REQUIRED BEFORE A RELEASE: the real-corpus
+      # sweep. CI has no library, so the strongest test of the write paths
+      # cannot run in it:
+      #
+      #   SWEEP_ROOT=/path/to/library SWEEP_SCRATCH=/path/with/space \
+      #     go test ./internal/scanner/ -run TestRealCorpusSweep -timeout 40m -v
+      #
+      # It puts every book through the write paths and asserts that nothing
+      # was lost -- the property, rather than a model of it. The 16 synthetic
+      # shapes below are a cheap standing approximation; they passed while the
+      # sweep found that 11 books in every 100 could not be saved at all.
+      # Run the sweep against a real library before publishing an image.
+
+      # The editor is how a person actually damages a library, and it is the
+      # one write path no Go test reaches. This drives the real app.js and
+      # asserts what the save does NOT send: a field nobody touched is absent
+      # from the request, so neither side can read a blank input as an
+      # erasure.
+      - name: Metadata editor sends only what changed
+        run: node cmd/gopds/web/ui/tests/payload.test.js .
 
   build-image:
-    needs: test
+    needs: [test, write-gate]
     runs-on: ubuntu-latest
     env:
-      SHOULD_PUBLISH: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release' }}
+      # PUBLISHING IS HALTED.
+      #
+      # Releases up to v0.1.0 rewrote Dublin Core elements by deleting every
+      # occurrence and appending one. In one real library that cost 70 books
+      # their repeated dc:date, dc:language, dc:description and dc:subject
+      # elements, including seven English novels left tagged ar-SA. v0.0.9
+      # shipped a guard meant to prevent exactly this and did not, because it
+      # checked three fields.
+      #
+      # The write-gate job above is the replacement, and the damage has been
+      # repaired. Publishing stays off until a release is cut deliberately,
+      # with claims narrow enough to survive being wrong.
+      #
+      # To resume: restore the expression that was here. Withdrawn release
+      # metadata is in gopds-handoff/release-backup/.
+      SHOULD_PUBLISH: "false"
 
     steps:
       - name: Checkout
