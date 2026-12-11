@@ -390,6 +390,44 @@ const maxSeriesPrefixWords = 6
 // Title strips trailing series annotations from a title and returns them as
 // structured series fields. Existing series values take precedence: this only
 // fills gaps, it never overwrites data the EPUB already declared.
+// editionMarkerRe matches a publishing-stage marker tacked onto a title.
+//
+// "A Beautiful Friendship-ARC" is an Advance Reader Copy of a novel called
+// A Beautiful Friendship. The suffix describes the copy, not the work, and it
+// is what made the series lookup miss the book entirely -- no catalogue lists
+// a novel by that name. Five books in a 3,840-book library carry one.
+//
+// The marker is only removed from the END of the title, and only as its own
+// word: "Arcadia" and "The Lost Arc" keep their names.
+// The bare form requires a hyphen, underscore, dash or bracket in front of it,
+// never a plain space: "Raiders of the Lost Arc" is a title whose last word is
+// Arc, and an earlier version of this took that word away. The spelled out
+// markers are unambiguous enough to allow a space.
+//
+// "eARC" is the electronic Advance Reader Copy and is just as common -- eleven
+// books in a 3,840-book library carry one, in four different shapes:
+// "Beginnings-eARC", "Uncompromising Honor - eARC", "Queen of Wands-eARC" and
+// "Islands of Rage and Hope (eARC)". The optional e must not make the pattern
+// looser anywhere else: "Acorna's Search" and "In Search of the Tomorrow" both
+// contain the letters e-a-r-c and must keep their names.
+var editionMarkerRe = regexp.MustCompile(`(?i)(?:` +
+	`[\-–—_]+\s*e?-?arc\s*$` + `|` +
+	`[\s\-–—_]*[(\[]\s*e?-?arc\s*[)\]]\s*$` + `|` +
+	`[\s\-–—_]*[(\[]?\s*(?:uncorrected proof|advance read(?:er|ing) copy|galley)\s*[)\]]?\s*$` +
+	`)`)
+
+// StripEditionMarker removes a trailing ARC or proof marker from a title. The
+// EPUB is not touched: this is how the title is read, not what is written.
+func StripEditionMarker(title string) string {
+	out := editionMarkerRe.ReplaceAllString(title, "")
+	if strings.TrimSpace(out) == "" {
+		// The whole title was the marker. Keep what we were given rather than
+		// leave a book with no title at all.
+		return title
+	}
+	return strings.TrimSpace(out)
+}
+
 func Title(raw, existingSeries, existingIndex string) TitleResult {
 	original := strings.TrimSpace(raw)
 	if original == "" {
@@ -397,7 +435,7 @@ func Title(raw, existingSeries, existingIndex string) TitleResult {
 	}
 
 	res := TitleResult{
-		Title:       collapseSpace(original),
+		Title:       collapseSpace(StripEditionMarker(original)),
 		Series:      sanitizeSeriesName(existingSeries),
 		SeriesIndex: strings.TrimSpace(existingIndex),
 	}

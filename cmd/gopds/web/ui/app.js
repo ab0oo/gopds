@@ -144,6 +144,7 @@ const App = {
                     <div class="field-table-body">${fieldRows}</div>
                     <div class="series-tools">
                         <button type="button" id="series-find" title="Look this book up on Wikidata and tag the other books of its series">Find Series Books</button>
+                        <button type="button" id="series-author-shelf" title="List every book by this author, unnumbered, so you can name the series and pick its volumes yourself">Define Series by Hand</button>
                         <button type="button" id="series-cleanup" title="Fix titles, authors and series numbering for every book in this series, checked against Wikidata">Clean Up Series</button>
                         <div class="edit-status" id="series-status"></div>
                     </div>
@@ -169,6 +170,7 @@ const App = {
         this.ui.olStatus = modal.querySelector('#ol-status');
         this.ui.olResults = modal.querySelector('#ol-results');
         this.ui.seriesFind = modal.querySelector('#series-find');
+        this.ui.seriesAuthorShelf = modal.querySelector('#series-author-shelf');
         this.ui.seriesCleanup = modal.querySelector('#series-cleanup');
         this.ui.seriesStatus = modal.querySelector('#series-status');
         this.ui.seriesResults = modal.querySelector('#series-results');
@@ -242,6 +244,7 @@ const App = {
             }
         });
         this.ui.seriesFind.addEventListener('click', () => this.findSeriesBooks());
+        this.ui.seriesAuthorShelf.addEventListener('click', () => this.findSeriesBooks({ authorShelf: true }));
         this.ui.seriesCleanup.addEventListener('click', () => this.findSeriesCleanup());
 
         this.ui.modalClose.addEventListener('click', () => this.closeModal());
@@ -1731,6 +1734,9 @@ const App = {
 
             // Series buttons are driven off Wikidata specifically.
             const wikidataHeld = this.wikidataHeld();
+            if (this.ui.seriesAuthorShelf) {
+                this.ui.seriesAuthorShelf.disabled = false;
+            }
             if (this.ui.seriesFind) {
                 this.ui.seriesFind.disabled = wikidataHeld;
             }
@@ -1780,21 +1786,33 @@ const App = {
         return (this.wikidataHoldUntil || 0) > Date.now();
     },
 
-    async findSeriesBooks() {
+    // opts.authorShelf asks for every book by the author, unnumbered, for a
+    // series no source knows: Star Kingdom is a spinoff of Honor Harrington
+    // set in the Honorverse and Wikidata has no item for it at all.
+    async findSeriesBooks(opts) {
         if (!this.modalBookId) {
             return;
         }
         const bookId = this.modalBookId;
+        const authorShelf = Boolean(opts && opts.authorShelf);
         const params = new URLSearchParams({
             title: (this.ui.fieldInputs.title.value || '').trim(),
             author: (this.ui.fieldInputs.author.value || '').trim()
         });
-        if (this.wikidataHeld()) {
+        if (authorShelf) {
+            params.set('author_shelf', 'true');
+        }
+        // The author's own shelf needs no upstream, so a rate-limit hold on
+        // Wikidata must not block the one path that works without it.
+        if (!authorShelf && this.wikidataHeld()) {
             return;
         }
         this.ui.seriesFind.disabled = true;
+        this.ui.seriesAuthorShelf.disabled = true;
         this.ui.seriesResults.innerHTML = '';
-        this.ui.seriesStatus.textContent = 'Looking up series on Wikidata...';
+        this.ui.seriesStatus.textContent = authorShelf
+            ? 'Listing every book by this author...'
+            : 'Looking up series on Wikidata...';
 
         try {
             const response = await fetch(`/api/books/${bookId}/series/lookup?${params}`);
@@ -1815,18 +1833,26 @@ const App = {
             }
             const series = Array.isArray(data.series) ? data.series : [];
             if (!series.length) {
-                this.ui.seriesStatus.textContent = 'Wikidata lists no series for this title and author.';
+                this.ui.seriesStatus.textContent = authorShelf
+                    ? 'No other books by this author are in the library.'
+                    : 'No series found. "Define Series by Hand" lists this author\u2019s books so you can build it yourself.';
                 return;
             }
-            this.ui.seriesStatus.textContent = series.length > 1
-                ? `This book belongs to ${series.length} series. Apply the one you want.`
-                : 'Review the matches, then apply.';
+            if (authorShelf) {
+                this.ui.seriesStatus.textContent =
+                    'Name the series, tick its books and number them, then apply. Nothing is written until you do.';
+            } else {
+                this.ui.seriesStatus.textContent = series.length > 1
+                    ? `This book belongs to ${series.length} series. Apply the one you want.`
+                    : 'Review the matches, then apply.';
+            }
             this.renderSeriesProposals(series);
         } catch (err) {
             this.ui.seriesStatus.textContent = `Error: ${err.message}`;
             console.error(err);
         } finally {
             this.ui.seriesFind.disabled = this.wikidataHeld();
+            this.ui.seriesAuthorShelf.disabled = false;
         }
     },
 
@@ -1871,11 +1897,17 @@ const App = {
                     <div class="series-block-head">
                         <label>Series name <input data-series-name value="${this.escapeHTML(name)}"></label>
                         <span class="edit-status">${p.matched} in library, ${entries.length} in series${
-                            p.source === 'filename'
+                            p.source === 'author'
+                                ? ' | every book by this author \u2014 tick the ones in this series and number them'
+                                : p.source === 'library'
+                                ? ' | the series already recorded on these books'
+                                : p.source === 'filename'
                                 ? ' | read from the books\u2019 own filenames, not from Wikidata'
-                                : (p.author_verified
-                                    ? ' | Wikidata, author confirmed'
-                                    : ' | Wikidata calls this a book series but names no author')
+                                : (p.source === 'wikidata+wikipedia'
+                                    ? ' | Wikidata plus the volume list from its Wikipedia article'
+                                    : (p.author_verified
+                                        ? ' | Wikidata, author confirmed'
+                                        : ' | Wikidata calls this a book series but names no author'))
                         }</span>
                     </div>
                     <div class="series-rows">

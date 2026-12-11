@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -266,5 +267,269 @@ func TestSeriesProposalsFromNamesGathersTheShelf(t *testing.T) {
 	// attached to whatever shelf is nearby.
 	if got := seriesProposalsFromNames(books[3], books); len(got) != 0 {
 		t.Errorf("proposed %+v for a book whose name names no series", got)
+	}
+}
+
+// Wikidata knows the series but often only part of it: the Safehold item lists
+// four volumes of ten, which is why a search engine answered "Safehold books
+// in order" better than this lookup did. The article Wikidata links to lists
+// them all, in a section called Volumes.
+func TestWikipediaVolumesFillInWhatWikidataLacks(t *testing.T) {
+	// The Volumes section of the Safehold article, as it reads.
+	const volumes = `=== Volumes ===
+* ''[[Off Armageddon Reef]]'' (2007)
+* ''[[By Schism Rent Asunder]]'' (2008)
+* ''[[By Heresies Distressed]]'' (2009)
+* ''[[A Mighty Fortress (novel)|A Mighty Fortress]]'' (2010)
+* ''[[How Firm a Foundation (novel)|How Firm a Foundation]]'' (2011)
+* ''[[Midst Toil and Tribulation]]'' (2012)
+* ''Like a Mighty Army'' (2014)
+* ''[[Hell's Foundations Quiver]]'' (2015)
+* ''At the Sign of Triumph'' (2016)
+* ''Through Fiery Trials'' (2019)
+`
+	got := volumeTitlesFromWikitext(volumes)
+	want := []string{
+		"Off Armageddon Reef", "By Schism Rent Asunder", "By Heresies Distressed",
+		"A Mighty Fortress", "How Firm a Foundation", "Midst Toil and Tribulation",
+		"Like a Mighty Army", "Hell's Foundations Quiver", "At the Sign of Triumph",
+		"Through Fiery Trials",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("read %d volumes, want %d:\n%v", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("volume %d = %q; want %q", i+1, got[i], want[i])
+		}
+	}
+}
+
+// A title with an apostrophe must survive. The first version of the pattern
+// excluded quotes from the captured text, so "Hell's Foundations Quiver" --
+// one of the ten -- was silently dropped and the series came back with nine.
+func TestAVolumeTitleWithAnApostropheIsRead(t *testing.T) {
+	got := volumeTitlesFromWikitext("* ''[[Hell's Foundations Quiver]]'' (2015)\n")
+	if len(got) != 1 || got[0] != "Hell's Foundations Quiver" {
+		t.Fatalf("got %v; want the one title with its apostrophe", got)
+	}
+}
+
+// The article is the fuller list; Wikidata is the structured one. Merging
+// keeps each volume's item id, so the anchor book still pins to its own
+// volume, and numbers them continuously from the article's order rather than
+// leaving six blanks after the fourth book.
+func TestMergeKeepsWikidataIDsAndTakesTheArticleOrder(t *testing.T) {
+	known := []seriesEntry{
+		{ID: "Q2937153", Title: "Off Armageddon Reef", Index: "1"},
+		{ID: "Q3201721", Title: "By Schism Rent Asunder", Index: "2"},
+		{ID: "Q4658242", Title: "A Mighty Fortress", Index: "4"},
+	}
+	titles := []string{
+		"Off Armageddon Reef", "By Schism Rent Asunder", "By Heresies Distressed",
+		"A Mighty Fortress", "How Firm a Foundation",
+	}
+	got := mergeWikipediaVolumes(known, titles)
+	if len(got) != 5 {
+		t.Fatalf("got %d volumes; want all five", len(got))
+	}
+	for i, want := range titles {
+		if got[i].Title != want {
+			t.Errorf("volume %d = %q; want %q (article order)", i+1, got[i].Title, want)
+		}
+		if got[i].Index != strconv.Itoa(i+1) {
+			t.Errorf("volume %q has index %q; want %d (continuous)", got[i].Title, got[i].Index, i+1)
+		}
+	}
+	if got[0].ID != "Q2937153" || got[3].ID != "Q4658242" {
+		t.Error("a volume lost the Wikidata id it had, so the anchor book can no longer pin to it")
+	}
+	if got[2].ID != "" || got[4].ID != "" {
+		t.Error("a volume Wikidata never listed was given an id")
+	}
+}
+
+// A volume Wikidata listed that the article does not mention is still a
+// volume. Dropping it would make the answer less complete, not more.
+func TestMergeKeepsAVolumeTheArticleOmits(t *testing.T) {
+	known := []seriesEntry{{ID: "Q1", Title: "An Omitted Novella", Index: "2.5"}}
+	got := mergeWikipediaVolumes(known, []string{"Book One", "Book Two"})
+	var found bool
+	for _, e := range got {
+		if e.Title == "An Omitted Novella" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("the merge dropped a volume Wikidata knew about: %+v", got)
+	}
+}
+
+// The editor's author box holds the whole contributor list, so the lookup is
+// handed "David Weber; Timothy Zahn" and compared it whole against Wikidata's
+// "David Weber". It matched nothing, and every co-authored book -- 588 in a
+// 3,836-book library -- silently returned no series. A Call to Duty is book
+// one of Manticore Ascendant and Wikidata says so plainly.
+func TestAContributorListStillMatchesOneAuthor(t *testing.T) {
+	for _, c := range []struct {
+		local, remote string
+		want          bool
+	}{
+		{"David Weber; Timothy Zahn", "David Weber", true},
+		{"David Weber; Timothy Zahn", "Timothy Zahn", true},
+		{"Caroline Peckham; Susanne Valenti", "Susanne Valenti", true},
+		{"David Weber & Timothy Zahn", "David Weber", true},
+		{"David Weber and Timothy Zahn", "Timothy Zahn", true},
+		{"David Weber", "David Weber; Timothy Zahn", true},
+		{"Kellerman, Jonathan", "Jonathan Kellerman", true},
+		// A comma is not a separator: that is one person, reversed.
+		{"Kellerman, Jonathan", "Jonathan Kellerman", true},
+		// And a genuine mismatch is still a mismatch.
+		{"David Weber; Timothy Zahn", "Brandon Sanderson", false},
+		{"", "David Weber", false},
+		{"David Weber", "", false},
+	} {
+		if got := sameAuthor(c.local, c.remote); got != c.want {
+			t.Errorf("sameAuthor(%q, %q) = %v; want %v", c.local, c.remote, got, c.want)
+		}
+	}
+}
+
+// Asked for the books in a series, answering "Wikidata lists no series" when
+// the series is written on the book in front of you is a poor answer. The
+// shelf is in the catalogue already.
+func TestTheSeriesAlreadyRecordedIsOffered(t *testing.T) {
+	books := []database.Book{
+		{ID: 950, Title: "A Call to Duty", Author: "David Weber", Series: "Manticore Ascendant", SeriesIndex: "1.0"},
+		{ID: 949, Title: "A Call to Arms", Author: "David Weber", Series: "Manticore Ascendant", SeriesIndex: "2"},
+		{ID: 952, Title: "A Call to Vengeance", Author: "David Weber", Series: "Manticore Ascendant", SeriesIndex: "3"},
+		{ID: 951, Title: "A Call to Insurrection", Author: "David Weber"},
+		{ID: 1, Title: "Something Else", Author: "Someone", Series: "Other"},
+	}
+	got := seriesProposalFromLibrary(books[0], books)
+	if len(got) != 1 {
+		t.Fatalf("got %d proposals; want the shelf this book is on", len(got))
+	}
+	p := got[0]
+	if p.Name != "Manticore Ascendant" || p.Source != "library" {
+		t.Errorf("got name=%q source=%q", p.Name, p.Source)
+	}
+	if len(p.Entries) != 3 {
+		t.Fatalf("got %d volumes; want the three books that record this series", len(p.Entries))
+	}
+	for i, want := range []string{"A Call to Duty", "A Call to Arms", "A Call to Vengeance"} {
+		if p.Entries[i].Title != want {
+			t.Errorf("volume %d = %q; want %q, ordered by the index already recorded", i+1, p.Entries[i].Title, want)
+		}
+	}
+
+	// A book with no series recorded gets nothing from this source.
+	if got := seriesProposalFromLibrary(books[3], books); len(got) != 0 {
+		t.Errorf("proposed %+v for a book with no series recorded", got)
+	}
+
+	// And it is not offered when another source already covers that shelf:
+	// those know about volumes the library does not have.
+	existing := []seriesProposal{{Name: "Manticore Ascendant", Source: "wikidata"}}
+	if !nameAlreadyProposed(existing, "Manticore Ascendant") {
+		t.Error("the same shelf would be offered twice")
+	}
+}
+
+// A series can contain other series. Honorverse lists Honor Harrington (28
+// parts), Manticore Ascendant (8), Wages of Sin and Beginnings alongside a
+// dozen individual novels, so asking for its volumes produced a list in which
+// four entries were shelves rather than books.
+func TestASubSeriesIsNotListedAsAVolume(t *testing.T) {
+	f := &fakeWikidata{
+		rows: []map[string]string{
+			{"m": "Q1", "mLabel": "Cycle Honor Harrington", "isSeries": "true"},
+			{"m": "Q2", "mLabel": "Manticore Ascendant", "isSeries": "true"},
+			{"m": "Q3", "mLabel": "A Beautiful Friendship", "isSeries": "false"},
+			{"m": "Q4", "mLabel": "Fire Season", "isSeries": "false"},
+		},
+	}
+	f.start(t)
+	entries, err := fetchWikidataSeriesEntries(http.DefaultClient, "Q1079141")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("got %d volumes: %+v -- sub-series must not be listed as books", len(entries), entries)
+	}
+	for _, e := range entries {
+		if e.Title == "Manticore Ascendant" || e.Title == "Cycle Honor Harrington" {
+			t.Errorf("%q is a shelf, not a book", e.Title)
+		}
+	}
+	if !strings.Contains(strings.Join(f.queries, "\n"), "?isSeries") {
+		t.Error("the volume query does not ask whether a member is itself a series")
+	}
+}
+
+// A book in both a sub-series and the universe around it belongs, usefully, to
+// the sub-series. The containing series is four sub-series and a dozen loose
+// novels, which is not a reading order.
+func TestTheNarrowestSeriesWins(t *testing.T) {
+	f := &fakeWikidata{
+		searchIDs: []string{"Q65766594"},
+		rows: []map[string]string{
+			{"book": "Q65766594", "series": "Q1079141", "seriesLabel": "Honorverse",
+				"authorLabel": "David Weber", "bookSeries": "true", "nested": "false"},
+			{"book": "Q65766594", "series": "Q65766585", "seriesLabel": "Manticore Ascendant",
+				"authorLabel": "David Weber", "bookSeries": "true", "nested": "true"},
+		},
+	}
+	f.start(t)
+	got, err := findWikidataSeries(http.DefaultClient, "A Call to Duty", "David Weber")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Name != "Manticore Ascendant" {
+		t.Fatalf("got %+v; want only the narrower series", got)
+	}
+}
+
+// Some series are in no database. Star Kingdom is a spinoff of Honor
+// Harrington set in the Honorverse, and Wikidata has no item for it: the only
+// series it offers for A Beautiful Friendship is the whole Honorverse. Rather
+// than dress that up as an answer, hand over the author's shelf.
+func TestTheAuthorsShelfIsOfferedForASeriesNoSourceKnows(t *testing.T) {
+	books := []database.Book{
+		{ID: 948, Title: "A Beautiful Friendship", Author: "David Weber"},
+		{ID: 1, Title: "Fire Season", Author: "David Weber"},
+		{ID: 2, Title: "Treecat Wars", Author: "David Weber"},
+		{ID: 3, Title: "On Basilisk Station", Author: "David Weber", Series: "Honor Harrington", SeriesIndex: "1"},
+		{ID: 4, Title: "Elantris", Author: "Brandon Sanderson"},
+	}
+	got := seriesProposalFromAuthor(books[0], books)
+	if len(got) != 1 {
+		t.Fatalf("got %d proposals; want the author's shelf", len(got))
+	}
+	p := got[0]
+	if p.Source != "author" {
+		t.Errorf("source = %q; the caller must be able to tell this from a real lookup", p.Source)
+	}
+	if len(p.Entries) != 4 {
+		t.Fatalf("got %d books; want the four by this author", len(p.Entries))
+	}
+	for _, e := range p.Entries {
+		if e.Index != "" {
+			t.Errorf("%q came with index %q; the volume order is the one thing this source cannot know",
+				e.Title, e.Index)
+		}
+		if len(e.Matches) != 1 {
+			t.Errorf("%q has no library book attached", e.Title)
+		}
+	}
+	// Someone else's book is not on this shelf.
+	for _, e := range p.Entries {
+		if e.Title == "Elantris" {
+			t.Error("a book by another author was included")
+		}
+	}
+	// A lone book is not a shelf worth offering.
+	if got := seriesProposalFromAuthor(books[4], books); len(got) != 0 {
+		t.Errorf("offered a shelf of one: %+v", got)
 	}
 }

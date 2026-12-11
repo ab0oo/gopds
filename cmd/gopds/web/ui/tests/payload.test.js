@@ -28,6 +28,13 @@ vm.createContext(sandbox);
 vm.runInContext(src + '\n;globalThis.__App = App; globalThis.__FIELDS = FIELDS;', sandbox);
 const App = sandbox.__App, FIELDS = sandbox.__FIELDS;
 
+let failed = 0;
+const check = (name, cond, detail) => {
+    console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}${cond ? '' : '  <-- ' + detail}`);
+    if (!cond) failed++;
+};
+
+async function main() {
 // Minimal stand-in for the modal's inputs.
 App.ui = { fieldInputs: {} };
 FIELDS.forEach((f) => { App.ui.fieldInputs[f.key] = { value: '' }; });
@@ -129,7 +136,34 @@ payload = App.collectLocalFields();
 check('  and saving it writes both as dc:creator',
     JSON.stringify(payload) === '{"authors":["Arthur C. Clarke","Frederik Pohl"]}', JSON.stringify(payload));
 
-// 8. a failed live load must not be saveable at all.
+// 8. "Define Series by Hand" must ask for the author's shelf, and must work
+//    when Wikidata is rate-limited -- that path needs no upstream at all.
+App.ui.fieldInputs.title.value = 'A Beautiful Friendship';
+App.ui.fieldInputs.author.value = 'David Weber';
+App.modalBookId = 948;
+App.ui.seriesResults = { innerHTML: '' };
+App.ui.seriesStatus = { textContent: '' };
+App.ui.seriesFind = { disabled: false };
+App.ui.seriesAuthorShelf = { disabled: false };
+App.rateLimit = { wikidata: { until: Date.now ? 0 : 0 } };
+let askedFor = null;
+sandbox.fetch = async (url) => {
+    askedFor = url;
+    return { ok: true, status: 200, json: async () => ({ book_id: 948, series: [] }) };
+};
+// Pretend Wikidata is held: the hand-built path must not be blocked by it.
+App.wikidataHeld = () => true;
+await App.findSeriesBooks({ authorShelf: true });
+check('the hand-built path asks for the author shelf',
+    !!askedFor && askedFor.includes('author_shelf=true'), String(askedFor));
+check('  and is not blocked by a Wikidata rate limit', askedFor !== null, 'it never issued the request');
+
+askedFor = null;
+await App.findSeriesBooks();
+check('the normal lookup does NOT ask for the author shelf, and respects the hold',
+    askedFor === null, String(askedFor));
+
+// 9. a failed live load must not be saveable at all.
 App.modalFieldsLoaded = false;
 App.loadedFields = {};
 App.auth = { authenticated: true };
@@ -143,5 +177,11 @@ App.handleMetadataSubmit({ preventDefault() {} });
 check('a form whose live load failed cannot be saved', !wrote, 'it issued a write');
 check('  and says why', /never loaded/i.test(status), status);
 
+
+}
+
+main().then(() => {
 console.log(failed ? `\n${failed} FAILURE(S)` : '\nall UI payload checks pass');
 process.exit(failed ? 1 : 0);
+
+}).catch((e) => { console.error(e); process.exit(1); });

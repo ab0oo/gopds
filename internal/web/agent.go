@@ -396,6 +396,11 @@ func (s *Server) HandleCapabilities(w http.ResponseWriter, r *http.Request) {
 		{Method: "POST", Path: "/api/admin/rebuild", Writes: []string{"db:books", "db:book_enrichment", "cache:data/covers"},
 			BulkSafe: true,
 			Notes:    "Re-reads every book and clears the cover cache. Book ids are preserved."},
+		{Method: "GET", Path: "/api/books/{id}/series/lookup", Writes: nil,
+			Notes: "Series proposals for one book, from Wikidata (both link directions, plus the volume " +
+				"list in its Wikipedia article), the books' own filenames, the series already recorded, " +
+				"and -- with ?author_shelf=true, or when nothing else was found -- every book by the " +
+				"author, unnumbered, for a series no source knows. Writes nothing."},
 		{Method: "GET", Path: "/api/admin/series/from-names", Writes: nil,
 			Notes: "Every series the library's own filenames imply, grouped and ordered, for review. " +
 				"Writes nothing; apply a shelf with POST /api/admin/series/apply."},

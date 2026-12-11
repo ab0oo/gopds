@@ -158,3 +158,101 @@ func TestSeriesBeforeAnExplicitBookNumber(t *testing.T) {
 		}
 	}
 }
+
+// A scene-release name has no delimiter between the title and the series:
+//
+//	Jonathan.Kellerman.City.Of.The.Dead.Alex.Delaware.37.2022.RETAIL.EPUB
+//
+// It is only readable because the title and author are known, so the series
+// is what remains after subtracting them. 16 books in one library are named
+// this way, and a split that guessed instead produced "Kellerman Bones Alex
+// Delaware".
+func TestSeriesFromDotSeparatedReleaseName(t *testing.T) {
+	for _, c := range []struct {
+		filename  string
+		title     string
+		author    string
+		wantName  string
+		wantIndex string
+	}{
+		{"Jonathan.Kellerman.City.Of.The.Dead.Alex.Delaware.37.2022.RETAIL.EPUB.eBook-NODE",
+			"City of the Dead", "Jonathan Kellerman", "Alex Delaware", "37"},
+		{"Jonathan.Kellerman.Bones.Alex.Delaware.23.2008.RETAIL.EPUB.eBook-CT",
+			"Bones", "Jonathan Kellerman", "Alex Delaware", "23"},
+		{"John.Scalzi-The.Collapsing.Empire.The.Interdependency.1.2017.RETAIL.EPUB",
+			"The Collapsing Empire", "John Scalzi", "The Interdependency", "1"},
+	} {
+		got := SeriesFromName(c.title, c.filename, c.author)
+		if len(got) == 0 {
+			t.Errorf("%q yielded nothing", c.filename)
+			continue
+		}
+		if got[0].Name != c.wantName || got[0].Index != c.wantIndex {
+			t.Errorf("%q -> %q #%q; want %q #%q", c.filename, got[0].Name, got[0].Index, c.wantName, c.wantIndex)
+		}
+	}
+
+	// Without the title to subtract, nothing is proposed rather than a guess.
+	if got := SeriesFromName("", "Jonathan.Kellerman.Bones.Alex.Delaware.23.2008.RETAIL.EPUB", "Jonathan Kellerman"); len(got) > 0 {
+		t.Errorf("guessed %q #%q with no title to subtract", got[0].Name, got[0].Index)
+	}
+	// A release name with no series between title and number yields nothing
+	// rather than an empty series.
+	if got := SeriesFromName("Artemis", "Andy.Weir.Artemis.2017.RETAIL.EPUB.eBook-NODE", "Andy Weir"); len(got) > 0 {
+		t.Errorf("guessed %q #%q from a book with no series in its name", got[0].Name, got[0].Index)
+	}
+}
+
+// An ARC suffix describes the copy, not the work. "A Beautiful Friendship-ARC"
+// is an Advance Reader Copy of a novel called A Beautiful Friendship, and no
+// catalogue lists a book by the longer name -- which is why the series lookup
+// could not find it at all. Five books in a 3,840-book library carry one.
+func TestStripEditionMarker(t *testing.T) {
+	for in, want := range map[string]string{
+		"A Beautiful Friendship-ARC":        "A Beautiful Friendship",
+		"Mission of Honor-ARC":              "Mission of Honor",
+		"War Maid's Choice-ARC":             "War Maid's Choice",
+		"The Hot Gate: Troy Rising III-ARC": "The Hot Gate: Troy Rising III",
+		"A Beautiful Friendship (ARC)":      "A Beautiful Friendship",
+		"Some Book - Uncorrected Proof":     "Some Book",
+		// eARC -- the electronic Advance Reader Copy -- in the four shapes
+		// that actually occur in the library.
+		"Beginnings-eARC":                    "Beginnings",
+		"Queen of Wands-eARC":                "Queen of Wands",
+		"Uncompromising Honor - eARC":        "Uncompromising Honor",
+		"Islands of Rage and Hope (eARC)":    "Islands of Rage and Hope",
+		"1636: The Ottoman Onslaught - eARC": "1636: The Ottoman Onslaught",
+		"Shadow of Freedom-e-ARC":            "Shadow of Freedom",
+		// Not markers: a word that merely contains or ends with those letters.
+		"Arcadia":                 "Arcadia",
+		"The Lost Arcanum":        "The Lost Arcanum",
+		"Raiders of the Lost Arc": "Raiders of the Lost Arc",
+		"Noah's Ark":              "Noah's Ark",
+		"A Beautiful Friendship":  "A Beautiful Friendship",
+		// These contain the letters e-a-r-c. The optional "e" must not reach
+		// into a word.
+		"Acorna\u2019s Search":                  "Acorna\u2019s Search",
+		"Gingerman - In Search of the Tomorrow": "Gingerman - In Search of the Tomorrow",
+		"The Search":                            "The Search",
+		"Research":                              "Research",
+		"Monarch":                               "Monarch",
+	} {
+		if got := StripEditionMarker(in); got != want {
+			t.Errorf("StripEditionMarker(%q) = %q; want %q", in, got, want)
+		}
+	}
+
+	// A title that is nothing but the marker keeps what it was given: better a
+	// strange title than none.
+	if got := StripEditionMarker("ARC"); got == "" {
+		t.Error("stripping left a book with no title at all")
+	}
+}
+
+// And the stripped form is what the catalogue records.
+func TestTitleNormalisationDropsTheARCSuffix(t *testing.T) {
+	res := Title("A Beautiful Friendship-ARC", "", "")
+	if res.Title != "A Beautiful Friendship" {
+		t.Errorf("Title = %q; want the work's name", res.Title)
+	}
+}

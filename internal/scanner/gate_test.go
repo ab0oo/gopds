@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/ab0oo/gopds/internal/normalize"
 )
 
 // Tests that protect the gate itself.
@@ -811,5 +813,84 @@ func TestAPreExistingOrphanDoesNotMakeABookReadOnly(t *testing.T) {
 	}
 	if !strings.Contains(string(doc), `refines="#nothing-points-here"`) {
 		t.Error("the write removed the pre-existing fault instead of leaving it alone")
+	}
+}
+
+// Title normalisation is read-side only. The file keeps what it says.
+//
+// The catalogue strips an "-eARC" suffix so a shelf of advance copies reads
+// like books, and resolves an EPUB3 subtitle so 102 books stop being called
+// "A Novel". None of that is written: a cleaned title in the catalogue and an
+// untouched dc:title in the file is the intended state, and a write happens
+// only when someone edits the metadata and says so.
+func TestNormalisationNeverReachesAWrite(t *testing.T) {
+	const opf = `<package version="3.0" unique-identifier="bid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:title id="maintitle">Beginnings-eARC</dc:title>
+<dc:title id="subtitle">An Anthology</dc:title>
+<meta property="title-type" refines="#maintitle">main</meta>
+<meta property="title-type" refines="#subtitle">subtitle</meta>
+<dc:creator>David Weber</dc:creator>
+<dc:identifier id="bid">urn:isbn:9781451638240</dc:identifier>
+<dc:description>Stories of the Honorverse.</dc:description>
+</metadata></package>`
+	dir := t.TempDir()
+	path := buildEPUBWithOPF(t, dir, "book.epub", opf)
+
+	// What the catalogue shows: normalised.
+	meta, err := ExtractMetadata(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shown := normalize.Title(meta.Title, "", "")
+	if shown.Title != "Beginnings" {
+		t.Errorf("the catalogue would show %q; want the work's name", shown.Title)
+	}
+
+	// What the editor shows: the file.
+	live, err := ExtractLiveMetadata(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live.Title != "Beginnings-eARC" {
+		t.Errorf("the editor shows %q; it must show what the file says", live.Title)
+	}
+
+	// A write that does not mention the title leaves it alone, suffix and all.
+	if _, err := UpdateEPUBMetadata(path, MetadataUpdate{
+		Title:        live.Title,
+		Series:       "Honorverse",
+		SeriesIndex:  "1",
+		DeclaredTags: map[string]int{},
+	}); err != nil {
+		t.Fatalf("write refused: %v", err)
+	}
+	doc, err := readOPFFromEPUB(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(doc), `<dc:title id="maintitle">Beginnings-eARC</dc:title>`) {
+		t.Errorf("a write replaced the file's title with the normalised one:\n%s", doc)
+	}
+	if !strings.Contains(string(doc), `<dc:title id="subtitle">An Anthology</dc:title>`) {
+		t.Errorf("the subtitle was lost:\n%s", doc)
+	}
+
+	// And an edit writes exactly what the editor was given -- no more, no less.
+	if _, err := UpdateEPUBMetadata(path, MetadataUpdate{Title: "Beginnings"}); err != nil {
+		t.Fatalf("an explicit title edit was refused: %v", err)
+	}
+	doc, err = readOPFFromEPUB(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(doc), `<dc:title id="maintitle">Beginnings</dc:title>`) {
+		t.Errorf("the edited title did not land:\n%s", doc)
+	}
+	live, err = ExtractLiveMetadata(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live.Description != "Stories of the Honorverse." {
+		t.Errorf("description = %q; the title edit damaged another field", live.Description)
 	}
 }

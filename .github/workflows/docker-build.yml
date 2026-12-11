@@ -82,6 +82,13 @@ jobs:
       - name: Writes use the standard, not a reader's conventions
         run: go test ./internal/scanner/ -count=1 -v -run 'TestNoWritePathInventsACalibreField|TestEPUB3Collection|TestABoxedSetIsNotASeries|TestRewriteOPFSeries|TestSeriesReadFromEitherConvention'
 
+      # Title normalisation is read-side only: the catalogue strips an eARC
+      # suffix and resolves an EPUB3 subtitle, and the file keeps what it says.
+      # A write happens when someone edits the metadata, not because the
+      # catalogue tidied a name.
+      - name: Normalisation never reaches a write
+        run: go test ./internal/scanner/ ./internal/normalize/ -count=1 -v -run 'TestNormalisationNeverReachesAWrite|TestStripEditionMarker|TestTitleNormalisationDropsTheARCSuffix|TestPrimaryTitle|TestBothReadPathsAgreeOnTheTitle'
+
       - name: Declarations cannot exceed what was asked for
         run: go test ./internal/scanner/ ./internal/web/ -count=1 -v -run 'Declar|TestAWriterGivenEmptyFieldsLeavesThemAlone|TestASubjectEditKeepsTheAttributesOfSurvivingSubjects|TestPartialPut|TestExplicitEmptyStillClears|TestWritingTheAuthorList|TestRenamingThePrimaryAuthor'
 

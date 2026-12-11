@@ -258,3 +258,65 @@ func freeCollectionID(doc, metadata []byte) string {
 		}
 	}
 }
+
+// primaryTitle is the book's title, which is not simply "the dc:title".
+//
+// EPUB 3 expresses a subtitle as a second dc:title and says which is which
+// with a refinement:
+//
+//	<dc:title id="maintitle">City of the Dead</dc:title>
+//	<dc:title id="subtitle">An Alex Delaware Novel</dc:title>
+//	<meta property="title-type" refines="#maintitle">main</meta>
+//	<meta property="title-type" refines="#subtitle">subtitle</meta>
+//
+// Decoding a repeated element into one string keeps the LAST one, so the
+// catalogue showed "An Alex Delaware Novel" for every Alex Delaware book and
+// "A Novel" for a shelf of Danielle Steel. 102 of the 103 books in a
+// 3,840-book library that carry more than one dc:title had the wrong title --
+// which also fed the series lookup and the metadata search, so neither could
+// find anything.
+//
+// The rule: the element refined as the main title, or failing that the first
+// one, which is what the specification calls primary.
+func primaryTitle(metadata []byte) string {
+	type titleEl struct{ id, value string }
+	titles := []titleEl{}
+	for _, m := range elementRe("dc:", "title").FindAllSubmatch(metadata, -1) {
+		titles = append(titles, titleEl{
+			id:    strings.TrimSpace(extractAttrValue(string(m[1]), "id")),
+			value: cleanXMLValue(string(m[2])),
+		})
+	}
+	if len(titles) == 0 {
+		for _, m := range elementRe("", "title").FindAllSubmatch(metadata, -1) {
+			titles = append(titles, titleEl{
+				id:    strings.TrimSpace(extractAttrValue(string(m[1]), "id")),
+				value: cleanXMLValue(string(m[2])),
+			})
+		}
+	}
+
+	kinds := map[string]string{}
+	for _, m := range epub3MetaRe.FindAllSubmatch(metadata, -1) {
+		attrs := string(m[1])
+		if !strings.EqualFold(strings.TrimSpace(extractAttrValue(attrs, "property")), "title-type") {
+			continue
+		}
+		id := strings.TrimPrefix(strings.TrimSpace(extractAttrValue(attrs, "refines")), "#")
+		if id != "" {
+			kinds[id] = strings.ToLower(cleanXMLValue(string(m[2])))
+		}
+	}
+
+	for _, t := range titles {
+		if t.value != "" && kinds[t.id] == "main" {
+			return t.value
+		}
+	}
+	for _, t := range titles {
+		if t.value != "" {
+			return t.value
+		}
+	}
+	return ""
+}

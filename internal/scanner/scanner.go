@@ -193,6 +193,11 @@ func ExtractMetadata(path string) (*OPF, error) {
 			}
 			if metaBlock, err := extractMetadataBlock(opfContent); err == nil {
 				opf.Creator = primaryAuthor(metaBlock)
+				// Not opf.Title: decoding repeated dc:title into one string
+				// keeps the last, which on an EPUB3 book is the subtitle.
+				if t := primaryTitle(metaBlock); t != "" {
+					opf.Title = t
+				}
 			}
 			if opf.Creator == "" && len(opf.Creators) > 0 {
 				opf.Creator = strings.TrimSpace(opf.Creators[0])
@@ -226,7 +231,9 @@ func ExtractLiveMetadata(epubPath string) (*EPUBMetadata, error) {
 	identifier := extractPreferredIdentifier(metaBlock)
 
 	return &EPUBMetadata{
-		Title:   extractFirstTagValue(metaBlock, "title"),
+		// primaryTitle, not the first element: EPUB3 says which dc:title is
+		// the main one and it is not always first.
+		Title:   primaryTitle(metaBlock),
 		Author:  primaryAuthor(metaBlock),
 		Authors: extractAllTagValues(metaBlock, "creator"),
 		// Language is the first element, which is what the EPUB spec calls

@@ -123,3 +123,90 @@ func TestSeriesReadFromEitherConvention(t *testing.T) {
 	}
 	_ = filepath.Base(both)
 }
+
+// EPUB 3 expresses a subtitle as a second dc:title, and says which is which.
+// Decoding a repeated element into one string keeps the last, so the
+// catalogue showed "An Alex Delaware Novel" for every Alex Delaware book and
+// "A Novel" for a shelf of Danielle Steel: 102 of the 103 books in a
+// 3,840-book library with more than one dc:title had the wrong title. It fed
+// the series lookup and the metadata search too, so neither could find
+// anything for them.
+func TestPrimaryTitlePrefersTheMainTitle(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		meta string
+		want string
+	}{
+		{
+			name: "the main title is not the last element",
+			meta: `<dc:title id="maintitle">City of the Dead</dc:title>` +
+				`<dc:title id="subtitle">An Alex Delaware Novel</dc:title>` +
+				`<meta property="title-type" refines="#maintitle">main</meta>` +
+				`<meta property="title-type" refines="#subtitle">subtitle</meta>`,
+			want: "City of the Dead",
+		},
+		{
+			name: "the main title is not the first element either",
+			meta: `<dc:title id="sub">A Novel</dc:title>` +
+				`<dc:title id="main">Finding Ashley</dc:title>` +
+				`<meta refines="#main" property="title-type">main</meta>` +
+				`<meta refines="#sub" property="title-type">subtitle</meta>`,
+			want: "Finding Ashley",
+		},
+		{
+			name: "with no refinement, the first element is primary",
+			meta: `<dc:title>Skyward Flight: the Collection</dc:title>` +
+				`<dc:title>Sunreach, ReDawn, Evershore</dc:title>`,
+			want: "Skyward Flight: the Collection",
+		},
+		{
+			name: "a single title is simply the title",
+			meta: `<dc:title>Deception: An Alex Delaware Novel</dc:title>`,
+			want: "Deception: An Alex Delaware Novel",
+		},
+		{
+			name: "no dc: prefix",
+			meta: `<title>Dune</title>`,
+			want: "Dune",
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := primaryTitle([]byte(c.meta)); got != c.want {
+				t.Errorf("primaryTitle = %q; want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// Both read paths must agree, or the editor shows one title and the catalogue
+// another -- which is how this was noticed.
+func TestBothReadPathsAgreeOnTheTitle(t *testing.T) {
+	dir := t.TempDir()
+	path := buildEPUBWithOPF(t, dir, "book.epub", `<package version="3.0" unique-identifier="bid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:title id="maintitle">City of the Dead</dc:title>
+<dc:title id="subtitle">An Alex Delaware Novel</dc:title>
+<meta property="title-type" refines="#maintitle">main</meta>
+<meta property="title-type" refines="#subtitle">subtitle</meta>
+<dc:creator>Jonathan Kellerman</dc:creator>
+<dc:identifier id="bid">x</dc:identifier>
+</metadata></package>`)
+
+	live, err := ExtractLiveMetadata(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live.Title != "City of the Dead" {
+		t.Errorf("the editor would show %q", live.Title)
+	}
+
+	opf, err := ExtractMetadata(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opf.Title != "City of the Dead" {
+		t.Errorf("the catalogue would show %q", opf.Title)
+	}
+	if live.Title != opf.Title {
+		t.Errorf("the two read paths disagree: %q vs %q", live.Title, opf.Title)
+	}
+}

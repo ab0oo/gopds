@@ -122,6 +122,18 @@ func SeriesFromName(title, filename, author string) []SeriesGuess {
 		for _, m := range parenSeriesRe.FindAllStringSubmatch(s, -1) {
 			add(m[1], m[2], "series and volume in parentheses")
 		}
+		// A scene-release name, where the parts are separated by dots:
+		//
+		//   Jonathan.Kellerman.City.Of.The.Dead.Alex.Delaware.37.2022.RETAIL
+		//
+		// There is no delimiter between the title and the series, so this is
+		// only readable because the author and the title are already known:
+		// take what sits before the volume number and subtract them. If
+		// either is missing from the name, nothing is proposed.
+		if name, idx, ok := seriesFromDotRelease(raw, title, author); ok {
+			add(name, idx, "dot-separated release name")
+		}
+
 		// "<title>: <series>: Book One" and "<title>: <series> | Book Three",
 		// where the segment before an explicit "Book N" is the series and the
 		// number may be spelled out. 28 books in the library name their series
@@ -205,6 +217,50 @@ func plausibleSeriesName(name string) bool {
 		}
 	}
 	return digits*2 < len([]rune(name))
+}
+
+// dotReleaseRe finds the volume number in a dot-separated release name: a
+// number followed by a four-digit year, which is what distinguishes it from
+// any other number in the name.
+var dotReleaseRe = regexp.MustCompile(`\.(\d{1,3})\.(?:19|20)\d{2}\.`)
+
+// seriesFromDotRelease reads the series out of a dot-separated release name by
+// subtracting what is already known.
+func seriesFromDotRelease(raw, title, author string) (string, string, bool) {
+	if strings.Count(raw, ".") < 4 {
+		return "", "", false
+	}
+	m := dotReleaseRe.FindStringSubmatchIndex(raw)
+	if m == nil {
+		return "", "", false
+	}
+	index := raw[m[2]:m[3]]
+	head := strings.Join(strings.Fields(strings.ReplaceAll(raw[:m[0]], ".", " ")), " ")
+
+	// Subtract the author and the title. Both have to be there, or this is
+	// not the shape it looks like and guessing would invent a series.
+	remainder := head
+	for _, known := range []string{author, title} {
+		known = strings.Join(strings.Fields(strings.ReplaceAll(known, ".", " ")), " ")
+		if known == "" {
+			return "", "", false
+		}
+		cut := cutFold(remainder, known)
+		if cut == remainder {
+			return "", "", false
+		}
+		remainder = cut
+	}
+	return strings.Join(strings.Fields(remainder), " "), index, true
+}
+
+// cutFold removes the first case-insensitive occurrence of sub from s.
+func cutFold(s, sub string) string {
+	i := strings.Index(strings.ToLower(s), strings.ToLower(sub))
+	if i < 0 {
+		return s
+	}
+	return s[:i] + " " + s[i+len(sub):]
 }
 
 // wordNumerals are the volume numbers that get spelled out. Beyond twelve they
