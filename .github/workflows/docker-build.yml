@@ -75,6 +75,13 @@ jobs:
       # into one. The tag list was pinned before these existed and the checks
       # themselves were not, which is how a change that exempted declared
       # fields from two of the three passed a green build.
+      # gopds writes fields the EPUB 3.3 specification defines and no reader's
+      # private conventions. Series used to be written as Calibre's
+      # <meta name="calibre:series">; those fields are read but never written
+      # and never removed. This stops that drifting back.
+      - name: Writes use the standard, not a reader's conventions
+        run: go test ./internal/scanner/ -count=1 -v -run 'TestNoWritePathInventsACalibreField|TestEPUB3Collection|TestABoxedSetIsNotASeries|TestRewriteOPFSeries|TestSeriesReadFromEitherConvention'
+
       - name: Declarations cannot exceed what was asked for
         run: go test ./internal/scanner/ ./internal/web/ -count=1 -v -run 'Declar|TestAWriterGivenEmptyFieldsLeavesThemAlone|TestASubjectEditKeepsTheAttributesOfSurvivingSubjects|TestPartialPut|TestExplicitEmptyStillClears|TestWritingTheAuthorList|TestRenamingThePrimaryAuthor'
 

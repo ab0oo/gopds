@@ -1870,7 +1870,13 @@ const App = {
                 <div class="series-block">
                     <div class="series-block-head">
                         <label>Series name <input data-series-name value="${this.escapeHTML(name)}"></label>
-                        <span class="edit-status">${p.matched} in library, ${entries.length} in series</span>
+                        <span class="edit-status">${p.matched} in library, ${entries.length} in series${
+                            p.source === 'filename'
+                                ? ' | read from the books\u2019 own filenames, not from Wikidata'
+                                : (p.author_verified
+                                    ? ' | Wikidata, author confirmed'
+                                    : ' | Wikidata calls this a book series but names no author')
+                        }</span>
                     </div>
                     <div class="series-rows">
                         <div class="series-row series-row-head">

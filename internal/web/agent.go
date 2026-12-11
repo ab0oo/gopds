@@ -396,6 +396,9 @@ func (s *Server) HandleCapabilities(w http.ResponseWriter, r *http.Request) {
 		{Method: "POST", Path: "/api/admin/rebuild", Writes: []string{"db:books", "db:book_enrichment", "cache:data/covers"},
 			BulkSafe: true,
 			Notes:    "Re-reads every book and clears the cover cache. Book ids are preserved."},
+		{Method: "GET", Path: "/api/admin/series/from-names", Writes: nil,
+			Notes: "Every series the library's own filenames imply, grouped and ordered, for review. " +
+				"Writes nothing; apply a shelf with POST /api/admin/series/apply."},
 		{Method: "GET", Path: "/api/admin/quality", Writes: nil, Notes: "Library-wide scores and flag counts."},
 		{Method: "GET", Path: "/api/admin/quality/queue", Writes: nil, Notes: "Worst-scoring books first; ?limit= &offset= page it."},
 	}

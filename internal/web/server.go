@@ -238,6 +238,10 @@ func (r metadataRequest) declaredRemovals() map[string]int {
 			"publisher":   r.Publisher,
 			"date":        r.Date,
 			"description": r.Description,
+			// Not a Dublin Core element, but it obeys the same rule: an
+			// explicit "" removes the EPUB 3 collection, an absent field
+			// leaves it alone.
+			"series": r.Series,
 		},
 		map[string]*[]string{
 			"subject":    r.Subjects,
@@ -257,6 +261,10 @@ func (r metadataPatchRequest) declaredRemovals() map[string]int {
 			"publisher":   r.Publisher,
 			"date":        r.Date,
 			"description": r.Description,
+			// Not a Dublin Core element, but it obeys the same rule: an
+			// explicit "" removes the EPUB 3 collection, an absent field
+			// leaves it alone.
+			"series": r.Series,
 		},
 		map[string]*[]string{
 			"subject":    r.Subjects,
@@ -483,6 +491,7 @@ func (s *Server) Router() http.Handler {
 	r.Put("/api/books/{id}/cover", s.requireAuth(s.HandleUpdateCover))
 	r.Get("/api/books/{id}/series/lookup", s.requireAuth(s.HandleSeriesLookup))
 	r.Post("/api/admin/series/apply", s.requireAuth(s.HandleSeriesApply))
+	r.Get("/api/admin/series/from-names", s.requireAuth(s.HandleSeriesFromNames))
 	r.Get("/api/books/{id}/series/cleanup", s.requireAuth(s.HandleSeriesCleanup))
 	r.Post("/api/admin/series/cleanup/apply", s.requireAuth(s.HandleSeriesCleanupApply))
 	r.Post("/api/admin/rebuild", s.requireAuth(s.HandleRebuildLibrary))

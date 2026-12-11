@@ -572,3 +572,244 @@ func TestASelfClosingElementIsNotAnOpeningTag(t *testing.T) {
 		}
 	}
 }
+
+// gopds writes fields the EPUB 3.3 specification defines, and no reader's
+// private conventions.
+//
+// Series was the exception: it was written as <meta name="calibre:series">,
+// which is Calibre's own invention. Those fields are still READ -- 847 books
+// in one library carry only them -- and they are never written and never
+// removed, because what is already in someone's file is theirs. This pins the
+// rule for every write path there is, so it cannot drift back.
+func TestNoWritePathInventsACalibreField(t *testing.T) {
+	const clean = `<package version="3.0" unique-identifier="bid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+<dc:title>Oathbringer</dc:title>
+<dc:creator opf:role="aut">Brandon Sanderson</dc:creator>
+<dc:identifier id="bid">urn:isbn:9780765326379</dc:identifier>
+<dc:language>en</dc:language>
+</metadata></package>`
+
+	for _, c := range []struct {
+		name  string
+		write func(t *testing.T, path string)
+	}{
+		{"the metadata writer", func(t *testing.T, path string) {
+			if _, err := UpdateEPUBMetadata(path, MetadataUpdate{
+				Title: "Oathbringer", Series: "The Stormlight Archive", SeriesIndex: "3",
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"the series writer", func(t *testing.T, path string) {
+			if _, err := UpdateEPUBSeries(path, "The Stormlight Archive", "3"); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := buildEPUBWithOPF(t, dir, "book.epub", clean)
+			c.write(t, path)
+
+			doc, err := readOPFFromEPUB(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := string(doc)
+			if strings.Contains(strings.ToLower(got), "calibre") {
+				t.Errorf("a write invented a Calibre field:\n%s", got)
+			}
+			for _, want := range []string{
+				`property="belongs-to-collection"`,
+				`>The Stormlight Archive</meta>`,
+				`property="collection-type">series</meta>`,
+				`property="group-position">3</meta>`,
+			} {
+				if !strings.Contains(got, want) {
+					t.Errorf("output missing the standard property %q:\n%s", want, got)
+				}
+			}
+			// And it reads back, which is the point of writing it.
+			live, err := ExtractLiveMetadata(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if live.Series != "The Stormlight Archive" || live.SeriesIndex != "3" {
+				t.Errorf("series reads back as %q #%q", live.Series, live.SeriesIndex)
+			}
+		})
+	}
+
+	// On a book that already carries Calibre's fields, they come out
+	// untouched -- not updated, not deleted.
+	t.Run("an existing calibre field is left exactly as it was", func(t *testing.T) {
+		const withCalibre = `<package version="2.0" unique-identifier="bid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:title>Question Quest</dc:title>
+<dc:creator>Piers Anthony</dc:creator>
+<dc:identifier id="bid">urn:isbn:9780380754915</dc:identifier>
+<meta name="calibre:series" content="Xanth"/>
+<meta name="calibre:series_index" content="14"/>
+</metadata></package>`
+		dir := t.TempDir()
+		path := buildEPUBWithOPF(t, dir, "book.epub", withCalibre)
+		if _, err := UpdateEPUBSeries(path, "Xanth Chronicles", "20"); err != nil {
+			t.Fatal(err)
+		}
+		doc, err := readOPFFromEPUB(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(doc)
+		for _, keep := range []string{
+			`<meta name="calibre:series" content="Xanth"/>`,
+			`<meta name="calibre:series_index" content="14"/>`,
+		} {
+			if !strings.Contains(got, keep) {
+				t.Errorf("the write changed or removed %s:\n%s", keep, got)
+			}
+		}
+		if !strings.Contains(got, `>Xanth Chronicles</meta>`) {
+			t.Errorf("the new series was not written as a collection:\n%s", got)
+		}
+		live, err := ExtractLiveMetadata(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if live.Series != "Xanth Chronicles" || live.SeriesIndex != "20" {
+			t.Errorf("series reads back as %q #%q; the stale Calibre value is winning", live.Series, live.SeriesIndex)
+		}
+	})
+}
+
+// A write that never mentions the series must leave it alone.
+//
+// Writing the series as an EPUB 3 collection reintroduced, for this one field,
+// the exact mistake that cost four releases on the Dublin Core elements: an
+// empty value read as "delete this". The real-corpus sweep caught it on the
+// third write of every book -- a declared subject edit, which says nothing
+// about the series, was removing the collection and then being refused for
+// orphaning its own refinements.
+func TestAWriteThatDoesNotMentionTheSeriesKeepsIt(t *testing.T) {
+	const opf = `<package version="3.0" unique-identifier="bid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:title>Oathbringer</dc:title>
+<dc:creator>Brandon Sanderson</dc:creator>
+<dc:identifier id="bid">urn:isbn:9780765326379</dc:identifier>
+<dc:subject>Fantasy</dc:subject>
+<meta property="belongs-to-collection" id="c1">The Stormlight Archive</meta>
+<meta refines="#c1" property="collection-type">series</meta>
+<meta refines="#c1" property="group-position">3</meta>
+</metadata></package>`
+	dir := t.TempDir()
+	path := buildEPUBWithOPF(t, dir, "book.epub", opf)
+
+	// A subject edit. It says nothing about the series.
+	if _, err := UpdateEPUBMetadata(path, MetadataUpdate{
+		Title:        "Oathbringer",
+		Subjects:     []string{"Fantasy", "Epic"},
+		DeclaredTags: map[string]int{"subject": 2},
+	}); err != nil {
+		t.Fatalf("the write was refused: %v", err)
+	}
+	live, err := ExtractLiveMetadata(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live.Series != "The Stormlight Archive" || live.SeriesIndex != "3" {
+		t.Errorf("series = %q #%q after a subject edit; it should be untouched", live.Series, live.SeriesIndex)
+	}
+
+	// And a declared clear still works, taking the refinements with it.
+	if _, err := UpdateEPUBMetadata(path, MetadataUpdate{
+		Title:        "Oathbringer",
+		DeclaredTags: map[string]int{"series": 0},
+	}); err != nil {
+		t.Fatalf("a declared series clear was refused: %v", err)
+	}
+	doc, err := readOPFFromEPUB(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, gone := range []string{"belongs-to-collection", `refines="#c1"`} {
+		if strings.Contains(string(doc), gone) {
+			t.Errorf("%q survived a declared clear:\n%s", gone, doc)
+		}
+	}
+}
+
+// The refines rule distinguishes an orphan from a pair removed together.
+func TestOrphanedRefinesAreRefusedButPairedRemovalIsNot(t *testing.T) {
+	before := summariseOPF([]byte(`<package><metadata>` +
+		`<dc:title id="t1">T</dc:title>` +
+		`<meta refines="#t1" property="file-as">T</meta>` +
+		`<meta property="belongs-to-collection" id="c1">S</meta>` +
+		`<meta refines="#c1" property="group-position">1</meta>` +
+		`</metadata></package>`))
+
+	// The collection and its refinement go together: allowed.
+	paired := summariseOPF([]byte(`<package><metadata>` +
+		`<dc:title id="t1">T</dc:title>` +
+		`<meta refines="#t1" property="file-as">T</meta>` +
+		`</metadata></package>`))
+	if err := paired.regressionAgainst(before, map[string]int{"series": 0}); err != nil {
+		t.Errorf("a collection removed with its own refinement was refused: %v", err)
+	}
+
+	// The element goes, the refinement stays: an orphan, which is the
+	// corruption this check exists for.
+	orphan := summariseOPF([]byte(`<package><metadata>` +
+		`<dc:title id="t1">T</dc:title>` +
+		`<meta refines="#t1" property="file-as">T</meta>` +
+		`<meta refines="#c1" property="group-position">1</meta>` +
+		`</metadata></package>`))
+	if err := orphan.regressionAgainst(before, map[string]int{"series": 0}); err == nil {
+		t.Error("a refines pointing at nothing was accepted")
+	}
+
+	// The refinement is stripped off an element that is still there: a loss.
+	stripped := summariseOPF([]byte(`<package><metadata>` +
+		`<dc:title id="t1">T</dc:title>` +
+		`<meta property="belongs-to-collection" id="c1">S</meta>` +
+		`<meta refines="#c1" property="group-position">1</meta>` +
+		`</metadata></package>`))
+	if err := stripped.regressionAgainst(before, nil); err == nil {
+		t.Error("a refinement deleted off a surviving element was accepted")
+	}
+}
+
+// A book that arrives with a refines already pointing at nothing stays
+// editable. The contract is no worse than before, not valid: a fault the file
+// came with must not make it permanently read-only.
+//
+// Tightening the refines rule broke this for a moment, and the existing suite
+// caught it. Pinned here too, next to the rule it constrains.
+func TestAPreExistingOrphanDoesNotMakeABookReadOnly(t *testing.T) {
+	broken := `<package version="3.0" unique-identifier="bid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:title>Already Broken</dc:title>
+<dc:creator>Someone</dc:creator>
+<dc:identifier id="bid">x</dc:identifier>
+<meta refines="#nothing-points-here" property="file-as">Broken, Already</meta>
+</metadata></package>`
+	dir := t.TempDir()
+	path := buildEPUBWithOPF(t, dir, "book.epub", broken)
+
+	if _, err := UpdateEPUBMetadata(path, MetadataUpdate{
+		Title: "Already Broken", Series: "A Series", SeriesIndex: "1",
+	}); err != nil {
+		t.Fatalf("a book that arrived with a dangling refines was made uneditable: %v", err)
+	}
+	live, err := ExtractLiveMetadata(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live.Series != "A Series" {
+		t.Errorf("series = %q; the edit did not land", live.Series)
+	}
+	// The fault is carried forward, not silently tidied away.
+	doc, err := readOPFFromEPUB(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(doc), `refines="#nothing-points-here"`) {
+		t.Error("the write removed the pre-existing fault instead of leaving it alone")
+	}
+}

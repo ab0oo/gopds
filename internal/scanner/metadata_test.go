@@ -673,7 +673,7 @@ func TestAssertNoRewriteRegressionRefusesRealDamage(t *testing.T) {
 			name: "EPUB3 subtitle deleted, dangling the refines",
 			damaged: strings.ReplaceAll(richOPF,
 				`<dc:title id="subtitle">Book Two</dc:title>`, ``),
-			want: "refines no longer resolve",
+			want: "refines point at nothing",
 		},
 		{
 			name: "co-author dropped",

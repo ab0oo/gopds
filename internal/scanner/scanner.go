@@ -244,8 +244,8 @@ func ExtractLiveMetadata(epubPath string) (*EPUBMetadata, error) {
 		Date:        extractFirstTagValue(metaBlock, "date"),
 		Description: extractFirstTagValue(metaBlock, "description"),
 		Subjects:    subjects,
-		Series:      extractMetaContentByName(metaBlock, "calibre:series"),
-		SeriesIndex: extractMetaContentByName(metaBlock, "calibre:series_index"),
+		Series:      seriesFromMetaBlock(metaBlock),
+		SeriesIndex: seriesIndexFromMetaBlock(metaBlock),
 	}, nil
 }
 
@@ -308,8 +308,9 @@ func rewriteOPFSeries(opfContent []byte, series, seriesIndex string) ([]byte, er
 	// Copy first: setMetaNameContent appends, and metadataInner aliases the
 	// OPF buffer, so appending in place would overwrite the bytes that follow.
 	newInner := append([]byte(nil), metadataInner...)
-	newInner, _ = setMetaNameContent(newInner, "calibre:series", series, false)
-	newInner, _ = setMetaNameContent(newInner, "calibre:series_index", seriesIndex, false)
+	// UpdateEPUBSeries exists to set the series, so an empty name here is an
+	// unambiguous request to remove it.
+	newInner, _ = setEPUB3Collection(newInner, opfContent, series, seriesIndex, true, false)
 
 	result := make([]byte, 0, len(opfContent)-len(metadataInner)+len(newInner))
 	result = append(result, opfContent[:start]...)
@@ -577,8 +578,11 @@ func rewriteOPFMetadata(opfContent []byte, update MetadataUpdate) ([]byte, error
 	if update.removes("subject") || len(update.Subjects) > 0 {
 		newInner, changed = setMultiTag(newInner, "subject", update.Subjects, changed)
 	}
-	newInner, changed = setMetaNameContent(newInner, "calibre:series", update.Series, changed)
-	newInner, changed = setMetaNameContent(newInner, "calibre:series_index", update.SeriesIndex, changed)
+	// The series goes in the property EPUB 3.3 defines. Calibre's fields are
+	// read but never written, and never removed either: what is already in
+	// someone's file is theirs.
+	newInner, changed = setEPUB3Collection(newInner, opfContent,
+		update.Series, update.SeriesIndex, update.removes("series"), changed)
 
 	// Nothing needed writing. That is not a failure and it is certainly not a
 	// missing metadata section -- metadataInnerBlock found one above, or we
@@ -702,6 +706,28 @@ func extractPreferredIdentifier(metadata []byte) string {
 	}
 
 	return first
+}
+
+// seriesFromMetaBlock reads the series, preferring the property EPUB 3.3
+// defines over Calibre's private convention.
+//
+// The standard field wins because it is the only one gopds writes. If Calibre
+// came first, a series written by this project would be invisible the moment
+// a stale calibre:series disagreed with it -- the edit would appear to do
+// nothing. Calibre's fields remain a source for the 847 books that carry only
+// them, and are never written and never removed.
+func seriesFromMetaBlock(metaBlock []byte) string {
+	if c := extractEPUB3Collection(metaBlock); c.Name != "" {
+		return c.Name
+	}
+	return extractMetaContentByName(metaBlock, "calibre:series")
+}
+
+func seriesIndexFromMetaBlock(metaBlock []byte) string {
+	if c := extractEPUB3Collection(metaBlock); c.Name != "" {
+		return c.Position
+	}
+	return extractMetaContentByName(metaBlock, "calibre:series_index")
 }
 
 func extractMetaContentByName(metadata []byte, name string) string {
@@ -1917,8 +1943,14 @@ type opfIntegrity struct {
 	uniqueID        string
 	uniqueIDRsolves bool
 	liveRefines     map[string]struct{}
-	counts          map[string]int
-	attributed      map[string]int
+	// refinesSeen is every id a <meta refines="#id"> points at, resolving or
+	// not. idsPresent is every id the document declares. Together they tell a
+	// refines that was orphaned apart from one that was removed along with
+	// the element it refined.
+	refinesSeen map[string]struct{}
+	idsPresent  map[string]struct{}
+	counts      map[string]int
+	attributed  map[string]int
 	// values holds each element's text so a rewrite that keeps the count but
 	// loses a value is still caught -- an element overwritten from another's
 	// text duplicates one value and silently drops another.
@@ -1979,6 +2011,8 @@ func summariseOPF(doc []byte) opfIntegrity {
 		metadataClosed: opfMetaCloseRe.Match(doc),
 		wellFormed:     wellFormedXML(doc),
 		liveRefines:    map[string]struct{}{},
+		refinesSeen:    map[string]struct{}{},
+		idsPresent:     map[string]struct{}{},
 		counts:         map[string]int{},
 		attributed:     map[string]int{},
 		values:         map[string][]string{},
@@ -2002,8 +2036,12 @@ func summariseOPF(doc []byte) opfIntegrity {
 
 	// Only refines that resolved are recorded: one that already dangled is
 	// pre-existing damage, not ours to answer for.
+	for id := range ids {
+		s.idsPresent[id] = struct{}{}
+	}
 	for _, m := range opfRefinesRe.FindAllSubmatch(doc, -1) {
 		ref := string(m[1])
+		s.refinesSeen[ref] = struct{}{}
 		if _, ok := ids[ref]; ok {
 			s.liveRefines[ref] = struct{}{}
 		}
@@ -2034,15 +2072,51 @@ func (after opfIntegrity) regressionAgainst(before opfIntegrity, declared map[st
 	if before.uniqueIDRsolves && !after.uniqueIDRsolves {
 		return fmt.Errorf("package unique-identifier %q no longer resolves to a dc:identifier", before.uniqueID)
 	}
-	var broken []string
+	// A <meta refines="#id"> that points at nothing is corruption: that is
+	// what dc:title losing its id does, and it is what this check was added
+	// for. It is NOT corruption for a refinement to disappear along with the
+	// element it refined -- clearing a series takes the collection and its
+	// collection-type and group-position away together, and the old rule read
+	// that legitimate pair as damage and refused the write.
+	// Only orphans this write CREATED. A book that arrives with a refines
+	// already pointing at nothing must stay editable: the contract is no
+	// worse than before, not valid, so a pre-existing fault cannot make a
+	// file permanently read-only.
+	wasOrphan := func(ref string) bool {
+		if _, seen := before.refinesSeen[ref]; !seen {
+			return false
+		}
+		_, resolved := before.idsPresent[ref]
+		return !resolved
+	}
+	var orphaned []string
+	for ref := range after.refinesSeen {
+		if _, ok := after.idsPresent[ref]; ok {
+			continue
+		}
+		if wasOrphan(ref) {
+			continue
+		}
+		orphaned = append(orphaned, ref)
+	}
+	if len(orphaned) > 0 {
+		sort.Strings(orphaned)
+		return fmt.Errorf("meta refines point at nothing: %s", strings.Join(orphaned, ", "))
+	}
+	var stripped []string
 	for ref := range before.liveRefines {
-		if _, ok := after.liveRefines[ref]; !ok {
-			broken = append(broken, ref)
+		if _, ok := after.liveRefines[ref]; ok {
+			continue
+		}
+		// Gone, and the element it refined is still here: a refinement was
+		// deleted off a surviving element, which loses metadata.
+		if _, stillThere := after.idsPresent[ref]; stillThere {
+			stripped = append(stripped, ref)
 		}
 	}
-	if len(broken) > 0 {
-		sort.Strings(broken)
-		return fmt.Errorf("meta refines no longer resolve: %s", strings.Join(broken, ", "))
+	if len(stripped) > 0 {
+		sort.Strings(stripped)
+		return fmt.Errorf("meta refines were removed from elements that are still present: %s", strings.Join(stripped, ", "))
 	}
 	for _, tag := range integrityTags {
 		floor, spokenFor := declared[tag]

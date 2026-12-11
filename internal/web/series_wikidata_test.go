@@ -1,0 +1,270 @@
+/* SPDX-License-Identifier: MIT */
+
+package web
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/ab0oo/gopds/internal/database"
+)
+
+// fakeWikidata answers the search and SPARQL endpoints with recorded shapes, so
+// the lookup's rules can be tested without the live service.
+type fakeWikidata struct {
+	searchIDs []string
+	rows      []map[string]string
+	queries   []string
+}
+
+func (f *fakeWikidata) start(t *testing.T) {
+	t.Helper()
+	prevS, prevA := wikidataSPARQLBase, wikidataAPIBase
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.RawQuery, "wbsearchentities") {
+			out := map[string]any{"search": []map[string]string{}}
+			hits := make([]map[string]string, 0, len(f.searchIDs))
+			for _, id := range f.searchIDs {
+				hits = append(hits, map[string]string{"id": id})
+			}
+			out["search"] = hits
+			_ = json.NewEncoder(w).Encode(out)
+			return
+		}
+		q, _ := url.QueryUnescape(r.URL.Query().Get("query"))
+		f.queries = append(f.queries, q)
+		bindings := make([]map[string]map[string]string, 0, len(f.rows))
+		for _, row := range f.rows {
+			b := map[string]map[string]string{}
+			for k, v := range row {
+				b[k] = map[string]string{"value": v}
+			}
+			bindings = append(bindings, b)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"results": map[string]any{"bindings": bindings},
+		})
+	}))
+	wikidataSPARQLBase, wikidataAPIBase = srv.URL, srv.URL
+	t.Cleanup(func() {
+		srv.Close()
+		wikidataSPARQLBase, wikidataAPIBase = prevS, prevA
+	})
+}
+
+// David Weber's Safehold, exactly as Wikidata records it: the books carry no
+// P179 at all, and the series item lists them with P527. Asking only for P179
+// -- which is all the lookup used to do -- found nothing, so neither Off
+// Armageddon Reef nor By Schism Rent Asunder could be linked to a series that
+// is right there.
+func TestSafeholdIsFoundThroughTheSeriesSideOfTheLink(t *testing.T) {
+	f := &fakeWikidata{
+		searchIDs: []string{"Q2937153"},
+		rows: []map[string]string{{
+			"book": "Q2937153", "series": "Q7398571", "seriesLabel": "Safehold",
+			"authorLabel": "David Weber", "bookSeries": "true",
+		}},
+	}
+	f.start(t)
+
+	got, err := findWikidataSeries(http.DefaultClient, "Off Armageddon Reef", "David Weber")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("got %d series; want Safehold", len(got))
+	}
+	if got[0].Name != "Safehold" || !got[0].AuthorVerified {
+		t.Errorf("got %+v; want Safehold with the author confirmed", got[0])
+	}
+
+	// Both directions must actually be asked for, or this passes for the
+	// wrong reason the moment the query is edited.
+	joined := strings.Join(f.queries, "\n")
+	for _, want := range []string{"wdt:P179", "wdt:P527", "UNION"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("the membership query does not mention %s:\n%s", want, joined)
+		}
+	}
+}
+
+// A title search returns whatever shares the name. "Total Recall" came back as
+// eleven television seasons and "Bones" as a skeleton, a bouillon and a level
+// of the Backrooms -- each offered as a suggestion because no author was
+// recorded either way, which the old code treated as permission.
+func TestTelevisionSeasonsAreNotOfferedAsBookSeries(t *testing.T) {
+	f := &fakeWikidata{
+		searchIDs: []string{"Q1"},
+		rows: []map[string]string{
+			{"book": "Q1", "series": "Q2", "seriesLabel": "JAG, season 3", "bookSeries": "false"},
+			{"book": "Q1", "series": "Q3", "seriesLabel": "Crossing Jordan, season 5", "bookSeries": "false"},
+			{"book": "Q1", "series": "Q4", "seriesLabel": "skeleton", "bookSeries": "false"},
+		},
+	}
+	f.start(t)
+
+	got, err := findWikidataSeries(http.DefaultClient, "Total Recall", "Philip K. Dick")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Errorf("offered %d non-book series: %+v", len(got), got)
+	}
+}
+
+// But a real book series with nobody named is still worth offering -- flagged,
+// not hidden.
+func TestAnUnattributedBookSeriesIsOfferedAsUnverified(t *testing.T) {
+	f := &fakeWikidata{
+		searchIDs: []string{"Q10"},
+		rows: []map[string]string{
+			{"book": "Q10", "series": "Q11", "seriesLabel": "The Belgariad", "bookSeries": "true"},
+		},
+	}
+	f.start(t)
+	got, err := findWikidataSeries(http.DefaultClient, "Enchanters' End Game", "David Eddings")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("got %d; want the series offered", len(got))
+	}
+	if got[0].AuthorVerified {
+		t.Error("nobody is named, so it must not claim the author is confirmed")
+	}
+}
+
+// An author who disagrees is still a rejection, book series or not.
+func TestADisagreeingAuthorIsStillRejected(t *testing.T) {
+	f := &fakeWikidata{
+		searchIDs: []string{"Q20"},
+		rows: []map[string]string{
+			{"book": "Q20", "series": "Q21", "seriesLabel": "Someone Else's Saga",
+				"authorLabel": "Brandon Sanderson", "bookSeries": "true"},
+		},
+	}
+	f.start(t)
+	got, err := findWikidataSeries(http.DefaultClient, "Storm Front", "Jim Butcher")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Errorf("offered a series whose recorded author is someone else: %+v", got)
+	}
+}
+
+// An author recorded on the SERIES counts, not only one on the book. Safehold
+// names David Weber on the series item too, and plenty of series items are the
+// only place the author appears.
+func TestAnAuthorOnTheSeriesItemConfirmsTheMatch(t *testing.T) {
+	f := &fakeWikidata{
+		searchIDs: []string{"Q30"},
+		rows: []map[string]string{
+			{"book": "Q30", "series": "Q31", "seriesLabel": "Safehold",
+				"seriesAuthorLabel": "David Weber", "bookSeries": "true"},
+		},
+	}
+	f.start(t)
+	got, err := findWikidataSeries(http.DefaultClient, "A Mighty Fortress", "David Weber")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || !got[0].AuthorVerified {
+		t.Fatalf("got %+v; want the series confirmed by the author on the series item", got)
+	}
+}
+
+// The volume list has to read the series side too, and take the ordinal from
+// whichever statement carries it. Safehold's ordinals are qualifiers on the
+// series' P527 statements, not on the books.
+func TestVolumeOrdinalsComeFromEitherStatement(t *testing.T) {
+	f := &fakeWikidata{
+		rows: []map[string]string{
+			{"m": "Q2937153", "mLabel": "Off Armageddon Reef", "ord": "1"},
+			{"m": "Q3201721", "mLabel": "By Schism Rent Asunder", "ord": "2"},
+			{"m": "Q3576606", "mLabel": "By Heresies Distressed", "ord": "3"},
+			{"m": "Q4658242", "mLabel": "A Mighty Fortress", "ord": "4"},
+		},
+	}
+	f.start(t)
+	entries, err := fetchWikidataSeriesEntries(http.DefaultClient, "Q7398571")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 4 {
+		t.Fatalf("got %d volumes; want 4", len(entries))
+	}
+	for i, want := range []string{"Off Armageddon Reef", "By Schism Rent Asunder", "By Heresies Distressed", "A Mighty Fortress"} {
+		if entries[i].Title != want {
+			t.Errorf("volume %d = %q; want %q (reading order)", i+1, entries[i].Title, want)
+		}
+	}
+	joined := strings.Join(f.queries, "\n")
+	for _, want := range []string{"p:P179", "p:P527", "pq:P1545"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("the volume query does not mention %s:\n%s", want, joined)
+		}
+	}
+}
+
+// The local half of the lookup: a series read out of the books' own names,
+// gathering the whole shelf rather than one book.
+//
+// Wikidata has nothing for most books -- 31 of a 42-book sample -- while 171
+// books in that same library name their series in the filename. A lookup that
+// ignores that is leaving the easiest answers on the floor.
+func TestSeriesProposalsFromNamesGathersTheShelf(t *testing.T) {
+	books := []database.Book{
+		{ID: 1, Title: "Lucky Universe", Author: "Joshua James",
+			Path: "/books/Joshua James/Joshua James - [Lucky's Marines 01] - Lucky Universe (epub).epub"},
+		{ID: 2, Title: "Lucky Strike", Author: "Joshua James",
+			Path: "/books/Joshua James/Joshua James - [Lucky's Marines 03] - Lucky Strike (epub).epub"},
+		{ID: 3, Title: "Lucky Shot", Author: "Joshua James",
+			Path: "/books/Joshua James/Joshua James - [Lucky's Marines 02] - Lucky Shot (epub).epub"},
+		{ID: 4, Title: "Something Else", Author: "Joshua James",
+			Path: "/books/Joshua James/Joshua James - Something Else.epub"},
+		{ID: 5, Title: "Survival", Author: "Russell Blake",
+			Path: "/books/Russell Blake/Russell Blake - [Jet 08] - Survival (epub).epub"},
+	}
+
+	got := seriesProposalsFromNames(books[0], books)
+	if len(got) == 0 {
+		t.Fatal("no proposal from a filename that names a series")
+	}
+	p := got[0]
+	if p.Name != "Lucky's Marines" {
+		t.Errorf("series = %q; want Lucky's Marines", p.Name)
+	}
+	if p.Source != "filename" {
+		t.Errorf("source = %q; a caller must be able to tell this from a Wikidata match", p.Source)
+	}
+	if p.AuthorVerified {
+		t.Error("a naming convention is not an author record; it must not claim verification")
+	}
+	if len(p.Entries) != 3 {
+		t.Fatalf("got %d volumes; want the three Lucky's Marines books and nothing else", len(p.Entries))
+	}
+	for i, want := range []struct {
+		title string
+		index string
+	}{{"Lucky Universe", "1"}, {"Lucky Shot", "2"}, {"Lucky Strike", "3"}} {
+		if p.Entries[i].Title != want.title || p.Entries[i].Index != want.index {
+			t.Errorf("volume %d = %q #%q; want %q #%q -- reading order, not file order",
+				i+1, p.Entries[i].Title, p.Entries[i].Index, want.title, want.index)
+		}
+		if len(p.Entries[i].Matches) != 1 {
+			t.Errorf("volume %d has %d local matches; want exactly the book it came from", i+1, len(p.Entries[i].Matches))
+		}
+	}
+
+	// A book whose name says nothing gets no proposal, rather than being
+	// attached to whatever shelf is nearby.
+	if got := seriesProposalsFromNames(books[3], books); len(got) != 0 {
+		t.Errorf("proposed %+v for a book whose name names no series", got)
+	}
+}

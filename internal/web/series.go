@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -54,6 +55,16 @@ type seriesProposal struct {
 	Name    string        `json:"name"`
 	Entries []seriesEntry `json:"entries"`
 	Matched int           `json:"matched"`
+	// AuthorVerified means Wikidata names an author -- on the book or on the
+	// series -- and it agrees with this book's author. When false, the series
+	// is offered because Wikidata classifies it as a book series and nobody
+	// is named either way. The caller is told which, because a confirmed match
+	// and a plausible one are not the same thing to act on.
+	AuthorVerified bool `json:"author_verified"`
+	// Source names where the proposal came from: "wikidata" when the series is
+	// recorded there, "filename" when it was read out of the names of the
+	// books themselves.
+	Source string `json:"source"`
 }
 
 type wikidataSearchResponse struct {
@@ -70,8 +81,15 @@ type sparqlResponse struct {
 	} `json:"results"`
 }
 
+// Overridable so the lookup can be tested against recorded Wikidata answers
+// rather than only against the live endpoint.
+var (
+	wikidataSPARQLBase = "https://query.wikidata.org/sparql"
+	wikidataAPIBase    = "https://www.wikidata.org/w/api.php"
+)
+
 func runSPARQL(client *http.Client, query string) ([]map[string]string, error) {
-	endpoint := "https://query.wikidata.org/sparql?format=json&query=" + url.QueryEscape(query)
+	endpoint := wikidataSPARQLBase + "?format=json&query=" + url.QueryEscape(query)
 	var raw sparqlResponse
 	if err := fetchWikidataJSON(client, endpoint, &raw); err != nil {
 		return nil, err
@@ -107,7 +125,7 @@ func findWikidataSeries(client *http.Client, title, author string) ([]wikidataSe
 	ids := make([]string, 0, 10)
 	seenID := map[string]struct{}{}
 	for _, q := range titleVariants(title) {
-		endpoint := "https://www.wikidata.org/w/api.php?action=wbsearchentities&format=json&language=en&type=item&limit=10&search=" + url.QueryEscape(q)
+		endpoint := wikidataAPIBase + "?action=wbsearchentities&format=json&language=en&type=item&limit=10&search=" + url.QueryEscape(q)
 		var res wikidataSearchResponse
 		if err := fetchWikidataJSON(client, endpoint, &res); err != nil {
 			return nil, err
@@ -130,10 +148,31 @@ func findWikidataSeries(client *http.Client, title, author string) ([]wikidataSe
 		return nil, nil
 	}
 
-	rows, err := runSPARQL(client, `SELECT ?book ?series ?seriesLabel ?authorLabel WHERE {
-  VALUES ?book { `+strings.Join(ids, " ")+` }
-  ?book wdt:P179 ?series.
+	// Wikidata records series membership in either direction and does not keep
+	// the two reciprocal. Asking only for P179 (book -> series) missed every
+	// series recorded as P527 (series -> has part), which includes David
+	// Weber's Safehold: the books carry no P179 at all, while the series item
+	// lists all four of them with ordinals.
+	//
+	// ?bookSeries is the type test. A title search returns whatever shares the
+	// name, so "Total Recall" came back as eleven television seasons and
+	// "Bones" as a skeleton, a bouillon and a level of the Backrooms. Every one
+	// of those had no author on either item, and the old code offered exactly
+	// those as "unverified" when nothing was verified. P31/P279* to Q277759
+	// covers book series, novel series, children's book series and literary
+	// trilogy, and excludes all of it.
+	vals := strings.Join(ids, " ")
+	rows, err := runSPARQL(client, `SELECT ?book ?series ?seriesLabel ?authorLabel ?seriesAuthorLabel ?bookSeries WHERE {
+  {
+    VALUES ?book { `+vals+` }
+    ?book wdt:P179 ?series.
+  } UNION {
+    VALUES ?book { `+vals+` }
+    ?series wdt:P527 ?book.
+  }
   OPTIONAL { ?book wdt:P50 ?author. }
+  OPTIONAL { ?series wdt:P50 ?seriesAuthor. }
+  BIND(EXISTS { ?series wdt:P31/wdt:P279* wd:Q277759 } AS ?bookSeries)
   SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
 }`)
 	if err != nil {
@@ -144,6 +183,7 @@ func findWikidataSeries(client *http.Client, title, author string) ([]wikidataSe
 	type state struct {
 		name                 string
 		hasAuthor, authorHit bool
+		bookSeries           bool
 	}
 	order := []key{}
 	found := map[key]*state{}
@@ -159,7 +199,16 @@ func findWikidataSeries(client *http.Client, title, author string) ([]wikidataSe
 			found[k] = st
 			order = append(order, k)
 		}
-		if a := strings.TrimSpace(row["authorLabel"]); a != "" {
+		if row["bookSeries"] == "true" {
+			st.bookSeries = true
+		}
+		// An author recorded on the series counts as much as one on the book.
+		// Safehold names David Weber; a television season names nobody.
+		for _, field := range []string{"authorLabel", "seriesAuthorLabel"} {
+			a := strings.TrimSpace(row[field])
+			if a == "" {
+				continue
+			}
 			st.hasAuthor = true
 			if sameAuthor(author, a) {
 				st.authorHit = true
@@ -174,9 +223,14 @@ func findWikidataSeries(client *http.Client, title, author string) ([]wikidataSe
 		switch {
 		case st.authorHit:
 			verified = append(verified, ws)
-		case !st.hasAuthor:
+		case !st.hasAuthor && st.bookSeries:
+			// Nobody is named on either item, but Wikidata does say this is a
+			// book series. Offered, and flagged as unverified.
 			unverified = append(unverified, ws)
 		}
+		// Anything else -- an author that disagrees, or no author and not a
+		// book series -- is dropped rather than put in front of someone as a
+		// suggestion they have to recognise as nonsense.
 	}
 	if len(verified) > 0 {
 		return verified, nil
@@ -190,9 +244,17 @@ func fetchWikidataSeriesEntries(client *http.Client, seriesID string) ([]seriesE
 	if !wikidataIDRe.MatchString(seriesID) {
 		return nil, fmt.Errorf("invalid series id %q", seriesID)
 	}
+	// Both directions again, and the ordinal can be a qualifier on either
+	// statement: Safehold's volumes carry theirs on the series' P527
+	// statements, not on the books.
 	rows, err := runSPARQL(client, `SELECT ?m ?mLabel ?ord WHERE {
-  ?m p:P179 ?st. ?st ps:P179 wd:`+seriesID+`.
-  OPTIONAL { ?st pq:P1545 ?ord. }
+  {
+    ?m p:P179 ?st. ?st ps:P179 wd:`+seriesID+`.
+    OPTIONAL { ?st pq:P1545 ?ord. }
+  } UNION {
+    wd:`+seriesID+` p:P527 ?st2. ?st2 ps:P527 ?m.
+    OPTIONAL { ?st2 pq:P1545 ?ord. }
+  }
   SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
 } LIMIT 1000`)
 	if err != nil {
@@ -337,6 +399,105 @@ func matchSeriesEntries(entries []seriesEntry, books []database.Book, anchor dat
 	return matched
 }
 
+// seriesProposalsFromNames reads a series out of the anchor book's own name and
+// gathers every library book whose name names the same series.
+//
+// This is the local half of the lookup. It needs no network, it is exact about
+// the volume when the name gives one, and it covers what Wikidata does not:
+// of 2,654 books with no series recorded, 171 say which series they belong to
+// in their own filename.
+//
+// The proposal is never written by itself. It arrives alongside anything
+// Wikidata offered, labelled source "filename" and never author-verified,
+// because the evidence is a naming convention rather than a record.
+func seriesProposalsFromNames(anchor database.Book, books []database.Book) []seriesProposal {
+	guesses := normalize.SeriesFromName(anchor.Title, nameForSeriesGuess(anchor.Path), anchor.Author)
+	if len(guesses) == 0 {
+		return nil
+	}
+
+	// One pass over the library, grouping every book by the series its name
+	// implies, so a proposal can list the whole shelf rather than one book.
+	type member struct {
+		book  database.Book
+		index string
+	}
+	byName := map[string][]member{}
+	display := map[string]string{}
+	for _, b := range books {
+		for _, g := range normalize.SeriesFromName(b.Title, nameForSeriesGuess(b.Path), b.Author) {
+			key := seriesNameKey(g.Name)
+			if _, ok := display[key]; !ok {
+				display[key] = g.Name
+			}
+			byName[key] = append(byName[key], member{book: b, index: g.Index})
+			break
+		}
+	}
+
+	out := make([]seriesProposal, 0, len(guesses))
+	for _, g := range guesses {
+		key := seriesNameKey(g.Name)
+		members := byName[key]
+		if len(members) == 0 {
+			continue
+		}
+		sort.SliceStable(members, func(i, j int) bool {
+			a, aok := parseSeriesIndex(members[i].index)
+			b, bok := parseSeriesIndex(members[j].index)
+			if aok != bok {
+				return aok
+			}
+			if aok && a != b {
+				return a < b
+			}
+			return strings.ToLower(members[i].book.Title) < strings.ToLower(members[j].book.Title)
+		})
+		entries := make([]seriesEntry, 0, len(members))
+		for _, m := range members {
+			entries = append(entries, seriesEntry{
+				Title: m.book.Title,
+				Index: m.index,
+				Matches: []seriesLocalMatch{{
+					BookID:      m.book.ID,
+					Title:       m.book.Title,
+					Author:      m.book.Author,
+					Series:      m.book.Series,
+					SeriesIndex: m.book.SeriesIndex,
+				}},
+			})
+		}
+		name := display[key]
+		if name == "" {
+			name = g.Name
+		}
+		out = append(out, seriesProposal{
+			ID:      "name:" + key,
+			Name:    name,
+			Entries: entries,
+			Matched: len(entries),
+			Source:  "filename",
+		})
+	}
+	return out
+}
+
+// seriesNameKey folds case and spacing so "Alex Delaware" and "alex  delaware"
+// group together.
+func seriesNameKey(name string) string {
+	return strings.ToLower(strings.Join(strings.Fields(name), " "))
+}
+
+// nameForSeriesGuess is the filename without its directory or extension, which
+// is where the series convention lives.
+func nameForSeriesGuess(path string) string {
+	base := filepath.Base(path)
+	if ext := filepath.Ext(base); ext != "" {
+		base = strings.TrimSuffix(base, ext)
+	}
+	return base
+}
+
 // HandleSeriesLookup proposes series assignments for a book and its siblings.
 // The optional title and author query parameters override the stored values,
 // so unsaved corrections in the editor are used for the lookup.
@@ -397,9 +558,32 @@ func (s *Server) HandleSeriesLookup(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		matched := matchSeriesEntries(entries, books, anchor, ws.BookID)
-		proposals = append(proposals, seriesProposal{ID: ws.ID, Name: ws.Name, Entries: entries, Matched: matched})
+		proposals = append(proposals, seriesProposal{
+			ID: ws.ID, Name: ws.Name, Entries: entries, Matched: matched,
+			AuthorVerified: ws.AuthorVerified, Source: "wikidata",
+		})
 	}
-	log.Printf("[series] lookup book_id=%d title=%q author=%q series=%d", book.ID, anchor.Title, anchor.Author, len(proposals))
+	// Wikidata has nothing to say about most books -- 31 of a 42-book sample
+	// came back empty because the item or the series link is not there. The
+	// books' own names often do: 171 books in a 3,840-book library name a
+	// series in their filename or title. Those are proposed too, after
+	// anything Wikidata confirmed, and labelled as what they are.
+	for _, p := range seriesProposalsFromNames(anchor, books) {
+		if _, ok := seenSeries[p.ID]; ok {
+			continue
+		}
+		seenSeries[p.ID] = struct{}{}
+		proposals = append(proposals, p)
+	}
+
+	verifiedCount := 0
+	for _, p := range proposals {
+		if p.AuthorVerified {
+			verifiedCount++
+		}
+	}
+	log.Printf("[series] lookup book_id=%d title=%q author=%q series=%d verified=%d",
+		book.ID, anchor.Title, anchor.Author, len(proposals), verifiedCount)
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(struct {
@@ -499,4 +683,96 @@ func (s *Server) applySeriesToBook(bookID int, series, index string) error {
 		return errors.New("EPUB written but the DB cache was not updated")
 	}
 	return nil
+}
+
+// HandleSeriesFromNames reports every series the library's own filenames imply,
+// for review before anything is written.
+//
+// 171 books in a 3,840-book library name a series that is not recorded on them.
+// Reviewing 86 proposed shelves at once is a different job from looking one
+// book up, so it gets its own read-only view. Nothing here writes; applying is
+// still POST /api/admin/series/apply, one shelf at a time, after a human has
+// looked.
+func (s *Server) HandleSeriesFromNames(w http.ResponseWriter, r *http.Request) {
+	books, err := s.db.GetAllBooks()
+	if err != nil {
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+	onlyUnset := !strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_set")), "true")
+
+	type row struct {
+		BookID      int    `json:"book_id"`
+		Title       string `json:"title"`
+		Author      string `json:"author"`
+		Index       string `json:"index"`
+		Rule        string `json:"rule"`
+		CurrentName string `json:"current_series"`
+	}
+	type group struct {
+		Name  string `json:"name"`
+		Books []row  `json:"books"`
+	}
+
+	byKey := map[string]*group{}
+	order := []string{}
+	considered, named := 0, 0
+	for _, b := range books {
+		if onlyUnset && strings.TrimSpace(b.Series) != "" {
+			continue
+		}
+		considered++
+		guesses := normalize.SeriesFromName(b.Title, nameForSeriesGuess(b.Path), b.Author)
+		if len(guesses) == 0 {
+			continue
+		}
+		named++
+		g := guesses[0]
+		key := seriesNameKey(g.Name)
+		grp, ok := byKey[key]
+		if !ok {
+			grp = &group{Name: g.Name}
+			byKey[key] = grp
+			order = append(order, key)
+		}
+		grp.Books = append(grp.Books, row{
+			BookID: b.ID, Title: b.Title, Author: b.Author,
+			Index: g.Index, Rule: g.Rule, CurrentName: b.Series,
+		})
+	}
+
+	groups := make([]group, 0, len(order))
+	for _, key := range order {
+		grp := byKey[key]
+		sort.SliceStable(grp.Books, func(i, j int) bool {
+			a, aok := parseSeriesIndex(grp.Books[i].Index)
+			bb, bok := parseSeriesIndex(grp.Books[j].Index)
+			if aok != bok {
+				return aok
+			}
+			if aok && a != bb {
+				return a < bb
+			}
+			return strings.ToLower(grp.Books[i].Title) < strings.ToLower(grp.Books[j].Title)
+		})
+		groups = append(groups, *grp)
+	}
+	sort.SliceStable(groups, func(i, j int) bool {
+		if len(groups[i].Books) != len(groups[j].Books) {
+			return len(groups[i].Books) > len(groups[j].Books)
+		}
+		return strings.ToLower(groups[i].Name) < strings.ToLower(groups[j].Name)
+	})
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(struct {
+		Considered int     `json:"books_considered"`
+		Named      int     `json:"books_naming_a_series"`
+		Series     []group `json:"series"`
+		Note       string  `json:"note"`
+	}{
+		Considered: considered, Named: named, Series: groups,
+		Note: "Read from the books' own filenames and titles. Nothing has been written. " +
+			"Apply a shelf with POST /api/admin/series/apply after reviewing it.",
+	})
 }

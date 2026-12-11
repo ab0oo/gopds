@@ -128,20 +128,27 @@ func rewriteOPFCleanup(opfContent []byte, update CleanupUpdate) ([]byte, error) 
 
 	if title := strings.TrimSpace(update.Title); title != "" {
 		inner, _ = replaceFirstElementText(inner, "title", title, nil)
-		// The sort title was derived from the old title ("Xanth 03 - ...");
-		// a stale one would keep sorting the book under its old name.
-		b, _ := setMetaNameContent([]byte(inner), "calibre:title_sort", "", false)
-		inner = string(b)
+		// The sort name was derived from the old title ("Xanth 03 - Castle
+		// Roogna"), so a stale one would keep sorting the book under a name
+		// it no longer has. The one that matters is the EPUB 3 refinement:
+		//
+		//   <meta refines="#titleid" property="file-as">…</meta>
+		//
+		// Calibre's calibre:title_sort is left exactly where it is. This used
+		// to delete it, which is housekeeping for a reader whose conventions
+		// gopds does not write and does not read -- 1,605 books in one
+		// library carry that field and nothing here consults it.
+		if id := firstElementID(inner, "title"); id != "" {
+			inner = replaceRefinesFileAs(inner, id, titleSortName(title))
+		}
 	}
 	if authors := nonEmpty(update.Authors); len(authors) > 0 {
 		inner = replaceAuthors(inner, authors)
 	}
+	// Written as an EPUB 3.3 collection, not as a Calibre field. See
+	// setEPUB3Collection.
 	if series := strings.TrimSpace(update.Series); series != "" {
-		b, _ := setMetaNameContent([]byte(inner), "calibre:series", series, false)
-		inner = string(b)
-	}
-	if index := strings.TrimSpace(update.SeriesIndex); index != "" {
-		b, _ := setMetaNameContent([]byte(inner), "calibre:series_index", index, false)
+		b, _ := setEPUB3Collection([]byte(inner), opfContent, series, strings.TrimSpace(update.SeriesIndex), false, false)
 		inner = string(b)
 	}
 
@@ -236,6 +243,32 @@ func replaceFirstElementText(metadata, tag, value string, editAttrs func(string)
 func replaceRefinesFileAs(metadata, id, sortName string) string {
 	re := regexp.MustCompile(`(?is)(<meta\b[^>]*\brefines\s*=\s*["']#` + regexp.QuoteMeta(id) + `["'][^>]*\bproperty\s*=\s*["']file-as["'][^>]*>)(.*?)(</meta\s*>)`)
 	return re.ReplaceAllString(metadata, "${1}"+strings.ReplaceAll(xmlEscapeString(sortName), "$", "$$")+"${3}")
+}
+
+// firstElementID is the id of the first dc:tag element, which is what a
+// <meta refines="#id"> has to point at.
+func firstElementID(metadata, tag string) string {
+	re := regexp.MustCompile(`(?is)<(?:dc:)?` + regexp.QuoteMeta(tag) + `\b((?:[^>/]|/[^>])*)>`)
+	m := re.FindStringSubmatch(metadata)
+	if m == nil {
+		return ""
+	}
+	id := regexp.MustCompile(`(?i)\bid\s*=\s*["']([^"']+)["']`).FindStringSubmatch(m[1])
+	if id == nil {
+		return ""
+	}
+	return id[1]
+}
+
+// titleSortName moves a leading article to the end, which is what a sort name
+// is for: "The Lost Road" sorts as "Lost Road, The".
+func titleSortName(title string) string {
+	for _, article := range []string{"The ", "A ", "An "} {
+		if strings.HasPrefix(title, article) {
+			return strings.TrimSpace(title[len(article):]) + ", " + strings.TrimSpace(article)
+		}
+	}
+	return title
 }
 
 // authorSortName turns "Piers Anthony" into "Anthony, Piers".

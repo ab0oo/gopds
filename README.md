@@ -184,6 +184,39 @@ much rather hear about it than have it happen quietly.
   importer can drive it over a webhook -- including keeping a book's id across a
   rename. See
   [Keeping in step with an external importer](#keeping-in-step-with-an-external-importer).
+- **Series is written as an EPUB 3.3 collection, never as a Calibre field.**
+
+  ```xml
+  <meta property="belongs-to-collection" id="…">The Stormlight Archive</meta>
+  <meta refines="#…" property="collection-type">series</meta>
+  <meta refines="#…" property="group-position">3</meta>
+  ```
+
+  `<meta name="calibre:series">` is one reader's private convention, not part
+  of any specification, and gopds used to write it. It is still **read** --
+  847 books in one library carry only those fields -- and it is never written
+  and never removed: what is already in your file is yours. An existing
+  collection keeps its id, because `<meta refines="#id">` points at it. The
+  standard field wins on read, since it is the only one written; otherwise an
+  edit would vanish behind a stale Calibre value. The same rule holds for sort
+  names: gopds maintains `opf:file-as` and the EPUB 3 `file-as` refinement and
+  leaves `calibre:title_sort` alone.
+- Series lookup from two sources:
+  - **Wikidata**, asking both directions of the link. Membership is recorded as
+    `P179` on the book or `P527` on the series and the two are not kept
+    reciprocal, so asking only for `P179` missed series that are plainly there
+    -- David Weber's Safehold among them. A suggestion is only offered when an
+    author matches on the book or the series, or when Wikidata classifies the
+    series as a book series; a title search otherwise returns television
+    seasons and, for *Bones*, a bouillon.
+  - **The books' own names.** `GET /api/admin/series/from-names` reports every
+    series the library's filenames imply, grouped and in reading order, and
+    writes nothing. Of 2,654 books with no series recorded in one library, 171
+    name one themselves: `[Lucky's Marines 01]`, `(Dragonriders of Pern - 2)`,
+    `The History of Middle-earth Vol-7`, `Zodiac Academy 6:`. Every pattern
+    requires the name and the number to be structurally separated, because a
+    wrong series written across a shelf is worse than none -- `1920:
+    America's Great War` and `Stone Cold (161)` are left alone.
 - Authenticated admin editing:
   - Live EPUB metadata edit/write via `PUT` or `PATCH`, both of which touch
     only the fields you send
