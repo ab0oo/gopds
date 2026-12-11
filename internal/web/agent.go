@@ -372,7 +372,9 @@ func (s *Server) HandleCapabilities(w http.ResponseWriter, r *http.Request) {
 			Notes:  "Partial update: only the fields present in the body change. Repeated fields round-trip, so co-authors survive."},
 		{Method: "POST", Path: "/api/admin/rescan", Writes: []string{"db:books", "db:book_enrichment"},
 			BulkSafe: true,
-			Notes:    "Incremental by file mod time. A metadata write advances mod_time, so use ?force=true to re-read and rescore every book without clearing the cover cache."},
+			Notes: "Incremental by file mod time. A metadata write advances mod_time, so use ?force=true to re-read and rescore every book without clearing the cover cache. " +
+				"NEITHER form removes rows for books whose files are gone -- only POST /api/admin/rebuild prunes, and it clears the cover cache as well. " +
+				"Delete files and rescan and the catalogue still lists them."},
 		{Method: "POST", Path: "/api/admin/index", Writes: []string{"db:books", "db:book_enrichment", "cache:data/covers"},
 			BulkSafe: true,
 			Notes:    "Re-reads named books instead of walking the library: {\"paths\":[...]}. Forces by default, since a rename leaves mod_time untouched. Paths from another application's mount point are resolved against this library. A path whose file is gone removes its row; a rename reported as old+new keeps the book's id. 409s while a library scan holds the database writer. At most " + strconv.Itoa(scanner.MaxIndexPaths) + " paths per call."},

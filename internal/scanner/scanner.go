@@ -48,7 +48,19 @@ type OPF struct {
 	// cannot express -- and the spec-primary first element is then often the
 	// wrong one.
 	Languages []string `xml:"metadata>language"`
-	Meta      []struct {
+	// Series and SeriesIndex are resolved by ExtractMetadata with the same
+	// precedence the live reader uses: the EPUB 3 collection first, because
+	// that is the only field gopds writes, then Calibre's.
+	//
+	// They exist because the indexer read <meta name="calibre:series">
+	// straight off the parsed OPF and never looked at the collection. A series
+	// written through the editor therefore did not reach the catalogue at all
+	// on a book with no Calibre field, and was overridden by a stale Calibre
+	// value on a book that had one -- so a deliberate edit looked like it had
+	// done nothing. Four Star Kingdom books were in exactly that state.
+	Series      string `xml:"-"`
+	SeriesIndex string `xml:"-"`
+	Meta        []struct {
 		Name    string `xml:"name,attr"`
 		Content string `xml:"content,attr"`
 	} `xml:"metadata>meta"`
@@ -198,6 +210,8 @@ func ExtractMetadata(path string) (*OPF, error) {
 				if t := primaryTitle(metaBlock); t != "" {
 					opf.Title = t
 				}
+				opf.Series = seriesFromMetaBlock(metaBlock)
+				opf.SeriesIndex = seriesIndexFromMetaBlock(metaBlock)
 			}
 			if opf.Creator == "" && len(opf.Creators) > 0 {
 				opf.Creator = strings.TrimSpace(opf.Creators[0])
@@ -2322,11 +2336,11 @@ func (s *Scanner) indexBookTx(tx *sql.Tx, realPath, path string, info fs.FileInf
 	// "Jonathan Kellerman - [Alex Delaware 01] - When the Bough Breaks"
 	// yields no series until the author is out of the way.
 	rawTitle := normalize.StripAuthorFromTitle(meta.Title, authorRes.Value)
-	// Calibre and friends record the series in <meta name="calibre:series">.
-	// Prefer that over anything parsed out of the title.
-	titleRes := normalize.Title(rawTitle,
-		metaContentByName(meta, "calibre:series"),
-		metaContentByName(meta, "calibre:series_index"))
+	// The series the book records beats anything parsed out of the title.
+	// meta.Series is the EPUB 3 collection when there is one and Calibre's
+	// field otherwise -- the same order the editor reads -- so a series
+	// written through the editor reaches the catalogue.
+	titleRes := normalize.Title(rawTitle, meta.Series, meta.SeriesIndex)
 	if rawTitle != meta.Title {
 		titleRes.Changed = true
 	}

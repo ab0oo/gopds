@@ -250,6 +250,10 @@ much rather hear about it than have it happen quietly.
     file's permission bits
 - Scanner modes:
   - Incremental rescan (changed/new books only, based on file mod time)
+  - Neither a rescan nor a forced rescan removes rows for books whose files
+    are gone. Only `POST /api/admin/rebuild` prunes, and it clears and
+    re-derives the cover cache at the same time. If you delete books from the
+    library, a rescan will still list them.
   - Forced rescan (`?force=true`): re-reads and rescores every book while
     leaving the cover cache in place
   - Full rebuild (re-read every book + clear cover cache + remove books whose files

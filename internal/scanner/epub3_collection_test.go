@@ -3,8 +3,11 @@
 package scanner
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/ab0oo/gopds/internal/database"
 )
 
 // The shape Brandon Sanderson's publisher ships, fractional position and all.
@@ -208,5 +211,144 @@ func TestBothReadPathsAgreeOnTheTitle(t *testing.T) {
 	}
 	if live.Title != opf.Title {
 		t.Errorf("the two read paths disagree: %q vs %q", live.Title, opf.Title)
+	}
+}
+
+// The two readers must agree about the series.
+//
+// This checks the readers, not the shelf: ExtractMetadata's fields are set
+// whether or not the indexer uses them, so it passed against the very indexer
+// it was written to catch. TestAScanRecordsTheSeriesTheBookDeclares scans a
+// library into a database and reads the row back, which is the one that
+// actually fails when the catalogue disagrees with the editor.
+//
+// The live reader was changed to prefer the EPUB 3 collection -- the only
+// field gopds writes -- and the indexer was not: it read
+// <meta name="calibre:series"> straight off the parsed OPF. So a series
+// written through the editor never reached the catalogue on a book with no
+// Calibre field, and was overridden by a stale Calibre value on a book that
+// had one. Four Star Kingdom books were in that state: the files said Star
+// Kingdom, the shelf said nothing, and one said "The Star Kingdom Series"
+// from years earlier.
+func TestTheCatalogueAndTheEditorAgreeOnTheSeries(t *testing.T) {
+	dir := t.TempDir()
+
+	t.Run("a collection and no calibre field", func(t *testing.T) {
+		path := buildEPUBWithOPF(t, dir, "no-calibre.epub", `<package version="3.0" unique-identifier="bid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:title>A Beautiful Friendship</dc:title><dc:creator>David Weber</dc:creator><dc:identifier id="bid">a</dc:identifier>
+<meta name="calibre:series_index" content="1"/>
+<meta property="belongs-to-collection" id="c1">Star Kingdom</meta>
+<meta refines="#c1" property="collection-type">series</meta>
+<meta refines="#c1" property="group-position">1.0</meta>
+</metadata></package>`)
+		assertSeriesAgrees(t, path, "Star Kingdom", "1.0")
+	})
+
+	t.Run("a collection alongside a stale calibre field", func(t *testing.T) {
+		path := buildEPUBWithOPF(t, dir, "stale-calibre.epub", `<package version="3.0" unique-identifier="bid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:title>Fire Season</dc:title><dc:creator>David Weber</dc:creator><dc:identifier id="bid">b</dc:identifier>
+<meta name="calibre:series" content="The Star Kingdom Series"/>
+<meta name="calibre:series_index" content="2"/>
+<meta property="belongs-to-collection" id="c1">Star Kingdom</meta>
+<meta refines="#c1" property="collection-type">series</meta>
+<meta refines="#c1" property="group-position">2.0</meta>
+</metadata></package>`)
+		assertSeriesAgrees(t, path, "Star Kingdom", "2.0")
+	})
+
+	t.Run("calibre only is still read", func(t *testing.T) {
+		path := buildEPUBWithOPF(t, dir, "calibre-only.epub", `<package version="2.0" unique-identifier="bid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:title>Question Quest</dc:title><dc:creator>Piers Anthony</dc:creator><dc:identifier id="bid">c</dc:identifier>
+<meta name="calibre:series" content="Xanth"/>
+<meta name="calibre:series_index" content="14"/>
+</metadata></package>`)
+		assertSeriesAgrees(t, path, "Xanth", "14")
+	})
+}
+
+func assertSeriesAgrees(t *testing.T, path, wantName, wantIndex string) {
+	t.Helper()
+	live, err := ExtractLiveMetadata(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live.Series != wantName || live.SeriesIndex != wantIndex {
+		t.Errorf("the editor shows %q #%q; want %q #%q", live.Series, live.SeriesIndex, wantName, wantIndex)
+	}
+	opf, err := ExtractMetadata(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opf.Series != wantName || opf.SeriesIndex != wantIndex {
+		t.Errorf("the catalogue would record %q #%q; want %q #%q", opf.Series, opf.SeriesIndex, wantName, wantIndex)
+	}
+	if opf.Series != live.Series || opf.SeriesIndex != live.SeriesIndex {
+		t.Errorf("the two read paths disagree: %q #%q vs %q #%q",
+			opf.Series, opf.SeriesIndex, live.Series, live.SeriesIndex)
+	}
+}
+
+// And the catalogue row itself, after a real scan.
+//
+// The previous test asserted ExtractMetadata's fields, which the indexer does
+// not have to use -- it passed against the very indexer it was meant to
+// catch. This one scans a library into a database and reads the row back,
+// which is what the shelf actually shows.
+func TestAScanRecordsTheSeriesTheBookDeclares(t *testing.T) {
+	root := t.TempDir()
+	write := func(dir, name, meta string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		buildEPUBWithOPF(t, filepath.Join(root, dir), name,
+			`<package version="3.0" unique-identifier="bid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">`+
+				meta+`<dc:creator>David Weber</dc:creator><dc:identifier id="bid">`+name+`</dc:identifier></metadata></package>`)
+	}
+
+	// The shape that was broken: a collection and no Calibre field at all.
+	write("a", "friendship.epub", `<dc:title>A Beautiful Friendship</dc:title>`+
+		`<meta name="calibre:series_index" content="1"/>`+
+		`<meta property="belongs-to-collection" id="c1">Star Kingdom</meta>`+
+		`<meta refines="#c1" property="collection-type">series</meta>`+
+		`<meta refines="#c1" property="group-position">1.0</meta>`)
+	// And the worse shape: a stale Calibre value beside the real one.
+	write("b", "fire.epub", `<dc:title>Fire Season</dc:title>`+
+		`<meta name="calibre:series" content="The Star Kingdom Series"/>`+
+		`<meta name="calibre:series_index" content="2"/>`+
+		`<meta property="belongs-to-collection" id="c1">Star Kingdom</meta>`+
+		`<meta refines="#c1" property="collection-type">series</meta>`+
+		`<meta refines="#c1" property="group-position">2.0</meta>`)
+	// Calibre-only books must keep working.
+	write("c", "xanth.epub", `<dc:title>Question Quest</dc:title>`+
+		`<meta name="calibre:series" content="Xanth"/>`+
+		`<meta name="calibre:series_index" content="14"/>`)
+
+	work := t.TempDir()
+	t.Chdir(work)
+	db, err := database.New(filepath.Join(work, "gopds.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := New(db).Start(root); err != nil {
+		t.Fatal(err)
+	}
+	books, errBooks := db.GetAllBooks()
+	if errBooks != nil {
+		t.Fatal(errBooks)
+	}
+	got := map[string][2]string{}
+	for _, b := range books {
+		got[b.Title] = [2]string{b.Series, b.SeriesIndex}
+	}
+	for title, want := range map[string][2]string{
+		"A Beautiful Friendship": {"Star Kingdom", "1.0"},
+		"Fire Season":            {"Star Kingdom", "2.0"},
+		"Question Quest":         {"Xanth", "14"},
+	} {
+		if got[title] != want {
+			t.Errorf("the shelf records %q as %q #%q; want %q #%q",
+				title, got[title][0], got[title][1], want[0], want[1])
+		}
 	}
 }

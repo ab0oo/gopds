@@ -86,6 +86,14 @@ jobs:
       # suffix and resolves an EPUB3 subtitle, and the file keeps what it says.
       # A write happens when someone edits the metadata, not because the
       # catalogue tidied a name.
+      # The catalogue and the editor must agree about the series. They did
+      # not: the live reader preferred the EPUB 3 collection and the indexer
+      # read Calibre's field, so a series written through the editor never
+      # reached the shelf on a book with no Calibre field and was overridden
+      # by a stale one on a book that had it.
+      - name: The shelf records what the book declares
+        run: go test ./internal/scanner/ -count=1 -v -run 'TestAScanRecordsTheSeriesTheBookDeclares|TestTheCatalogueAndTheEditorAgreeOnTheSeries'
+
       - name: Normalisation never reaches a write
         run: go test ./internal/scanner/ ./internal/normalize/ -count=1 -v -run 'TestNormalisationNeverReachesAWrite|TestStripEditionMarker|TestTitleNormalisationDropsTheARCSuffix|TestPrimaryTitle|TestBothReadPathsAgreeOnTheTitle'
 
