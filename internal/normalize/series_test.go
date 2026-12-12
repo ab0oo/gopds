@@ -256,3 +256,45 @@ func TestTitleNormalisationDropsTheARCSuffix(t *testing.T) {
 		t.Errorf("Title = %q; want the work's name", res.Title)
 	}
 }
+
+// A volume number stuck on the end of a series name belongs in the index.
+//
+// Four Russell Blake books arrived with calibre:series "BLACK 01", "BLACK 03",
+// "BLACK 04" and "BLACK 05" and an index of 1.0 on every one, so one
+// four-volume series showed up as four one-book series each numbered 1. The
+// filenames said [Black 05] and [Black 03]: the right answer was sitting next
+// to the wrong one.
+//
+// The zero padding is the whole signal. Real series names do end in numbers,
+// and those must survive untouched.
+func TestPaddedVolumeMovesOutOfTheSeriesName(t *testing.T) {
+	for _, c := range []struct {
+		series, index string
+		wantSeries    string
+		wantIndex     string
+	}{
+		{"BLACK 05", "1.0", "BLACK", "5"},
+		{"BLACK 01", "1.0", "BLACK", "1"},
+		{"The Demon Cycle 01", "", "The Demon Cycle", "1"},
+		{"Black Widowers Mysteries 02", "1", "Black Widowers Mysteries", "2"},
+		{"Xanth-03", "1.0", "Xanth", "3"},
+		{"Wheel of Time #07", "", "Wheel of Time", "7"},
+		// A deliberate index is not overwritten; the name is still cleaned.
+		{"BLACK 05", "2.5", "BLACK", "2.5"},
+		// Real names ending in a number keep it: no padding, nothing to move.
+		{"Babylon 5", "3", "Babylon 5", "3"},
+		{"Area 51", "2", "Area 51", "2"},
+		{"Apollo 13", "1", "Apollo 13", "1"},
+		{"Fahrenheit 451", "1", "Fahrenheit 451", "1"},
+		{"Blake's 7", "1", "Blake's 7", "1"},
+		// Nothing to do.
+		{"Dragonriders of Pern", "4", "Dragonriders of Pern", "4"},
+		{"", "", "", ""},
+	} {
+		res := Title("Some Book", c.series, c.index)
+		if res.Series != c.wantSeries || res.SeriesIndex != c.wantIndex {
+			t.Errorf("Title(_, %q, %q) -> series %q #%q; want %q #%q",
+				c.series, c.index, res.Series, res.SeriesIndex, c.wantSeries, c.wantIndex)
+		}
+	}
+}

@@ -302,6 +302,34 @@ All configuration is via environment variables.
 
 The server listens on port `8880` by default (see `LISTEN_ADDR`).
 
+### What gopds reads, and in what order
+
+gopds reads two things: **the metadata inside each EPUB, and the names of the
+files and folders around it.** Nothing else. It does not require a metadata
+server, it does not read another application's database, and it will not stop
+working because a service it never needed is down. External lookups --
+Wikidata, Wikipedia, OpenLibrary, Google Books -- are only ever consulted when
+you ask for one, they only ever *propose*, and nothing is written without you
+applying it.
+
+**The file's own metadata wins.** Everything below is what happens when the
+metadata is absent, or when the question is one metadata does not answer:
+
+| decision | metadata | what the layout contributes |
+| --- | --- | --- |
+| title | `dc:title`, or the element refined as `title-type: main` | nothing; a title parsed out of a filename is only used when there is no usable metadata at all |
+| author | `dc:creator` | when a file names no author, one is taken from an `<Author>/<Title>/book.epub` layout rather than left blank |
+| series | the EPUB 3 collection, then `calibre:series` | when neither is present, a series the filename names is **proposed** for review -- never written on its own |
+| cover | the image the package document declares, then the best image inside the book | a sibling `cover.jpg` is used only when it beats the book's own artwork, and never against an explicit declaration |
+| category | `dc:subject` | `CATEGORY_SOURCE=path` derives it from the folders instead; `auto` falls back to them |
+| identity | -- | a book that moves is recognised by its trailing path segments, so it keeps its id |
+
+So the layout matters, but only as a fallback and only where it is written down
+here. It is a convenience for libraries that are organised that way, not a
+requirement: a flat directory of EPUBs with good metadata indexes perfectly
+well, and a beautifully organised tree of files with empty metadata will lean
+on the layout for everything it can.
+
 ### Category sources
 
 `CATEGORY_SOURCE` selects how each book's category and subcategory are determined during a scan:
@@ -518,7 +546,10 @@ which yields author `Isaac Asimov`, series `R Daneel Olivaw` #3, and title `The
 Robots of Dawn`.
 
 When a file's own metadata names no author at all, one is derived from an
-`<Author>/<Title>/book.epub` library layout instead of being left blank.
+`<Author>/<Title>/book.epub` library layout instead of being left blank -- the
+folder names the author more reliably than parsing a filename does. This is a
+fallback and only a fallback; see
+[What gopds reads, and in what order](#what-gopds-reads-and-in-what-order).
 
 When an EPUB lists several creators, the first author is used, not illustrators
 or translators. Anything normalization cannot decide with certainty -- multi-author

@@ -895,8 +895,27 @@ func (s *Server) HandleSeriesLookup(w http.ResponseWriter, r *http.Request) {
 		proposals = append(proposals, p)
 	}
 
-	// Last of all: every book by this author, so a series no source knows
-	// can still be defined by hand.
+	// Wikidata has nothing to say about most books -- 31 of a 42-book sample
+	// came back empty because the item or the series link is not there. The
+	// books' own names often do: 171 books in a 3,840-book library name a
+	// series in their filename or title. Those are proposed too, after
+	// anything Wikidata confirmed, and labelled as what they are.
+	for _, p := range seriesProposalsFromNames(anchor, books) {
+		if _, ok := seenSeries[p.ID]; ok {
+			continue
+		}
+		seenSeries[p.ID] = struct{}{}
+		proposals = append(proposals, p)
+	}
+
+	// Last of all -- after every source that might actually know the answer --
+	// every book by this author, so a series no source knows can still be
+	// defined by hand.
+	//
+	// The order matters: this proposal is the longest and the least informed,
+	// and it was being offered before the filename source. Asking for the
+	// series of Blood Test put 50 unnumbered Kellerman books in front of the
+	// 36-volume Alex Delaware shelf that was sitting right behind it.
 	//
 	// Some series are not in any database. "Star Kingdom" is a spinoff of
 	// Honor Harrington set in the Honorverse; Wikidata has no item for it at
@@ -912,19 +931,6 @@ func (s *Server) HandleSeriesLookup(w http.ResponseWriter, r *http.Request) {
 				proposals = append(proposals, p)
 			}
 		}
-	}
-
-	// Wikidata has nothing to say about most books -- 31 of a 42-book sample
-	// came back empty because the item or the series link is not there. The
-	// books' own names often do: 171 books in a 3,840-book library name a
-	// series in their filename or title. Those are proposed too, after
-	// anything Wikidata confirmed, and labelled as what they are.
-	for _, p := range seriesProposalsFromNames(anchor, books) {
-		if _, ok := seenSeries[p.ID]; ok {
-			continue
-		}
-		seenSeries[p.ID] = struct{}{}
-		proposals = append(proposals, p)
 	}
 
 	verifiedCount := 0

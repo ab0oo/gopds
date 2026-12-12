@@ -533,3 +533,42 @@ func TestTheAuthorsShelfIsOfferedForASeriesNoSourceKnows(t *testing.T) {
 		t.Errorf("offered a shelf of one: %+v", got)
 	}
 }
+
+// The author's whole shelf is the least informed proposal there is, so it is
+// offered only when nothing else found anything -- and that means after the
+// filenames have been tried, not before.
+//
+// It was running first. Asking for the series of Blood Test put 50 unnumbered
+// Kellerman books in front of the 36-volume Alex Delaware shelf sitting right
+// behind it, which is the noisiest answer winning on ordering alone.
+func TestTheAuthorShelfIsOnlyOfferedWhenNothingElseKnows(t *testing.T) {
+	books := []database.Book{
+		{ID: 1, Title: "Blood Test", Author: "Jonathan Kellerman",
+			Path: "/b/Jonathan Kellerman/Blood Test/Jonathan Kellerman - [Alex Delaware 02] - Blood Test.epub"},
+		{ID: 2, Title: "Over the Edge", Author: "Jonathan Kellerman",
+			Path: "/b/Jonathan Kellerman/Over the Edge/Jonathan Kellerman - [Alex Delaware 03] - Over the Edge.epub"},
+		{ID: 3, Title: "Billy Straight", Author: "Jonathan Kellerman",
+			Path: "/b/Jonathan Kellerman/Billy Straight/Jonathan Kellerman - Billy Straight.epub"},
+	}
+
+	// The filename source knows this shelf, so the author shelf must not be
+	// what the reader is shown.
+	named := seriesProposalsFromNames(books[0], books)
+	if len(named) == 0 {
+		t.Fatal("the filename source found nothing; the premise of this test is gone")
+	}
+	if named[0].Source != "filename" {
+		t.Errorf("first proposal source = %q; want the filename shelf", named[0].Source)
+	}
+
+	// And it is still available on demand, for a series nothing knows.
+	shelf := seriesProposalFromAuthor(books[2], books)
+	if len(shelf) != 1 || shelf[0].Source != "author" {
+		t.Fatalf("the author shelf is no longer reachable: %+v", shelf)
+	}
+	for _, e := range shelf[0].Entries {
+		if e.Index != "" {
+			t.Errorf("%q came numbered; the author shelf cannot know the order", e.Title)
+		}
+	}
+}

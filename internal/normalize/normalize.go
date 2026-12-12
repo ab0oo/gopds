@@ -11,6 +11,7 @@ package normalize
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -440,6 +441,17 @@ func Title(raw, existingSeries, existingIndex string) TitleResult {
 		SeriesIndex: strings.TrimSpace(existingIndex),
 	}
 
+	// A volume number stuck on the end of the series name belongs in the
+	// index. The recorded index is only overwritten when it looks like a
+	// value nobody chose: a book that really is volume 1 of "The Demon Cycle
+	// 01" loses nothing, and one that carries a deliberate index keeps it.
+	if name, vol, ok := splitPaddedVolume(res.Series); ok {
+		res.Series = sanitizeSeriesName(name)
+		if isDefaultSeriesIndex(res.SeriesIndex) {
+			res.SeriesIndex = vol
+		}
+	}
+
 	if m := seriesWithNameRe.FindStringSubmatch(res.Title); m != nil {
 		name := collapseSpace(m[1])
 		// Guard against eating a real subtitle: require something name-shaped.
@@ -529,6 +541,41 @@ func splitSeriesPrefix(title string) (name, index, rest string, ok bool) {
 // sanitizeSeriesName rejects series values that are really genre labels.
 // Some EPUBs put "Horror" or "Fantasy" in calibre:series, which would render
 // as a nonsense series card grouping unrelated books together.
+// paddedVolumeInSeriesName matches a series name with a zero-padded volume
+// number stuck on the end: "BLACK 05", "The Demon Cycle 01".
+//
+// The padding is the whole signal. Real series names do end in numbers --
+// Babylon 5, Area 51, Apollo 13 -- but nobody writes Babylon 05, because a
+// leading zero exists to make volumes sort. Four Russell Blake books arrived
+// with calibre:series "BLACK 01", "BLACK 03", "BLACK 04" and "BLACK 05" and an
+// index of 1.0 on every one, so one four-volume series became four one-book
+// series, each numbered 1.
+var paddedVolumeInSeriesName = regexp.MustCompile(`^(.*\S)[\s\-_#]+(0\d{1,2})$`)
+
+// splitPaddedVolume pulls that number out, returning the series name and the
+// volume. It leaves a name with no padded number alone.
+func splitPaddedVolume(name string) (string, string, bool) {
+	m := paddedVolumeInSeriesName.FindStringSubmatch(strings.TrimSpace(name))
+	if m == nil {
+		return name, "", false
+	}
+	n, err := strconv.Atoi(m[2])
+	if err != nil || n <= 0 {
+		return name, "", false
+	}
+	return strings.TrimSpace(m[1]), strconv.Itoa(n), true
+}
+
+// isDefaultSeriesIndex reports whether an index looks like a value nobody
+// chose. A packager that puts the volume in the name tends to leave this at 1.
+func isDefaultSeriesIndex(index string) bool {
+	switch strings.TrimSpace(index) {
+	case "", "0", "1", "1.0", "01":
+		return true
+	}
+	return false
+}
+
 func sanitizeSeriesName(raw string) string {
 	name := collapseSpace(raw)
 	if name == "" {
