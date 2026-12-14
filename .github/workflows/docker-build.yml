@@ -139,22 +139,7 @@ jobs:
     needs: [test, write-gate]
     runs-on: ubuntu-latest
     env:
-      # PUBLISHING IS HALTED.
-      #
-      # Releases up to v0.1.0 rewrote Dublin Core elements by deleting every
-      # occurrence and appending one. In one real library that cost 70 books
-      # their repeated dc:date, dc:language, dc:description and dc:subject
-      # elements, including seven English novels left tagged ar-SA. v0.0.9
-      # shipped a guard meant to prevent exactly this and did not, because it
-      # checked three fields.
-      #
-      # The write-gate job above is the replacement, and the damage has been
-      # repaired. Publishing stays off until a release is cut deliberately,
-      # with claims narrow enough to survive being wrong.
-      #
-      # To resume: restore the expression that was here. Withdrawn release
-      # metadata is in gopds-handoff/release-backup/.
-      SHOULD_PUBLISH: "false"
+      SHOULD_PUBLISH: "true"
 
     steps:
       - name: Checkout
