@@ -243,15 +243,19 @@ func TestEnrichStampsAttemptedOnRealNoMatch(t *testing.T) {
 	prevOL, prevGB := openLibraryGate, googleBooks
 	openLibraryGate = &rateGate{Source: "Open Library", nowFn: func() time.Time { return now }}
 	googleBooks = newGoogleBooksGate(func() time.Time { return now })
-	prevEndpoint := googleBooksEndpoint
-	// Both sources answer successfully with nothing.
+	prevEndpoint, prevOLBase := googleBooksEndpoint, openLibraryBase
+	// Both sources answer successfully with nothing. Both endpoints must be
+	// stubbed: with only Google Books pointed at the stub this reached the real
+	// openlibrary.org, and a 503 or a timeout there is inconclusive rather than
+	// a no-match, so the test failed on upstream availability.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"numFound":0,"docs":[],"items":[]}`))
 	}))
-	googleBooksEndpoint = srv.URL
+	googleBooksEndpoint, openLibraryBase = srv.URL, srv.URL
 	t.Cleanup(func() {
 		srv.Close()
 		openLibraryGate, googleBooks, googleBooksEndpoint = prevOL, prevGB, prevEndpoint
+		openLibraryBase = prevOLBase
 	})
 
 	db, id, _ := agentFixture(t, `<dc:title>Nonexistent</dc:title><dc:creator>Nobody</dc:creator>`)

@@ -43,16 +43,37 @@ type OPF struct {
 	Description string   `xml:"metadata>description"`
 	Subjects    []string `xml:"metadata>subject"`
 	Identifiers []string `xml:"metadata>identifier"`
+	// Languages is every dc:language. More than one distinct value means the
+	// file contradicts itself about its own language, which a single field
+	// cannot express -- and the spec-primary first element is then often the
+	// wrong one.
+	Languages []string `xml:"metadata>language"`
+	// Series and SeriesIndex are resolved by ExtractMetadata with the same
+	// precedence the live reader uses: the EPUB 3 collection first, because
+	// that is the only field gopds writes, then Calibre's.
+	//
+	// They exist because the indexer read <meta name="calibre:series">
+	// straight off the parsed OPF and never looked at the collection. A series
+	// written through the editor therefore did not reach the catalogue at all
+	// on a book with no Calibre field, and was overridden by a stale Calibre
+	// value on a book that had one -- so a deliberate edit looked like it had
+	// done nothing. Four Star Kingdom books were in exactly that state.
+	Series      string `xml:"-"`
+	SeriesIndex string `xml:"-"`
 	Meta        []struct {
 		Name    string `xml:"name,attr"`
 		Content string `xml:"content,attr"`
 	} `xml:"metadata>meta"`
-	Manifest []struct {
-		ID         string `xml:"id,attr"`
-		Href       string `xml:"href,attr"`
-		Properties string `xml:"properties,attr"`
-		MediaType  string `xml:"media-type,attr"`
-	} `xml:"manifest>item"`
+	Manifest []ManifestItem `xml:"manifest>item"`
+}
+
+// ManifestItem is one <item> in the package document's manifest. Named rather
+// than anonymous so the cover rules can take one.
+type ManifestItem struct {
+	ID         string `xml:"id,attr"`
+	Href       string `xml:"href,attr"`
+	Properties string `xml:"properties,attr"`
+	MediaType  string `xml:"media-type,attr"`
 }
 
 type EPUBMetadata struct {
@@ -61,8 +82,11 @@ type EPUBMetadata struct {
 	// Authors is every dc:creator in file order, with Author as the primary.
 	// A caller that round-trips metadata needs the whole list, or writing back
 	// what it read silently drops a book's co-authors.
-	Authors    []string `json:"authors"`
-	Language   string   `json:"language"`
+	Authors  []string `json:"authors"`
+	Language string   `json:"language"`
+	// Languages is every dc:language in file order. More than one distinct
+	// value means the file contradicts itself; Language alone cannot show that.
+	Languages  []string `json:"languages,omitempty"`
 	Identifier string   `json:"identifier"`
 	// Identifiers is every dc:identifier in file order. Identifier is the
 	// preferred one (an ISBN where there is one), not the only one.
@@ -84,6 +108,30 @@ type MetadataUpdate struct {
 	// co-authored book without the single-value field flattening it.
 	Creators   []string
 	Identifier string
+	// ReplaceIdentifierValue is the existing dc:identifier value whose element
+	// should receive Identifier.
+	//
+	// The primary identifier is chosen by scheme preference rather than by
+	// position, so "set the identifier" cannot mean "rewrite the first
+	// element" -- that destroys whatever the first element held. Handing the
+	// writer a rebuilt list does not work either: reading collapses equal
+	// values, so the list is shorter than the element count whenever two
+	// identifiers share a value, and writing it prunes one. 640 books in a
+	// 3,839-book library have a repeated dc:identifier value, and a
+	// single-field edit on any of them was refused outright.
+	//
+	// Naming the old value touches exactly one element and cannot change the
+	// element count.
+	ReplaceIdentifierValue string
+	// DeclaredTags records the Dublin Core fields whose value this update
+	// explicitly supplies, mapped to how many values it supplies: 0 for a
+	// field it means to empty, N for a repeated field it is replacing with N
+	// values. Only a declared tag may lose elements, and never below its
+	// count. Leave it nil -- then nothing can be removed at all, which is the
+	// right default for every caller that reads a file, changes one thing and
+	// writes it back.
+	DeclaredTags map[string]int
+
 	// Identifiers, when non-empty, is the authoritative list and takes
 	// precedence over Identifier -- an ISBN and the reader's UUID can both be
 	// kept deliberately rather than by accident.
@@ -102,7 +150,17 @@ type CoverOption struct {
 	MediaType string `json:"media_type"`
 	Width     int    `json:"width"`
 	Height    int    `json:"height"`
-	IsCurrent bool   `json:"is_current"`
+	// IsCurrent means this image is the one being served right now, decided
+	// by comparing it with the cached cover rather than by guessing. It used
+	// to mean "the filename or the manifest suggests this one", and the UI
+	// checked the first candidate when nothing matched -- so a guess was
+	// presented as the current state.
+	IsCurrent bool `json:"is_current"`
+	// Declared means the package document names this image as the cover.
+	Declared bool `json:"declared"`
+	// Digest identifies the image bytes, so the caller can tell which
+	// candidate is on screen.
+	Digest string `json:"digest"`
 }
 
 var (
@@ -147,6 +205,13 @@ func ExtractMetadata(path string) (*OPF, error) {
 			}
 			if metaBlock, err := extractMetadataBlock(opfContent); err == nil {
 				opf.Creator = primaryAuthor(metaBlock)
+				// Not opf.Title: decoding repeated dc:title into one string
+				// keeps the last, which on an EPUB3 book is the subtitle.
+				if t := primaryTitle(metaBlock); t != "" {
+					opf.Title = t
+				}
+				opf.Series = seriesFromMetaBlock(metaBlock)
+				opf.SeriesIndex = seriesIndexFromMetaBlock(metaBlock)
 			}
 			if opf.Creator == "" && len(opf.Creators) > 0 {
 				opf.Creator = strings.TrimSpace(opf.Creators[0])
@@ -180,25 +245,71 @@ func ExtractLiveMetadata(epubPath string) (*EPUBMetadata, error) {
 	identifier := extractPreferredIdentifier(metaBlock)
 
 	return &EPUBMetadata{
-		Title:       extractFirstTagValue(metaBlock, "title"),
-		Author:      primaryAuthor(metaBlock),
-		Authors:     extractAllTagValues(metaBlock, "creator"),
+		// primaryTitle, not the first element: EPUB3 says which dc:title is
+		// the main one and it is not always first.
+		Title:   primaryTitle(metaBlock),
+		Author:  primaryAuthor(metaBlock),
+		Authors: extractAllTagValues(metaBlock, "creator"),
+		// Language is the first element, which is what the EPUB spec calls
+		// primary. Languages carries all of them, because a stock Calibre
+		// template leaves a stray dc:language behind and the spec-correct
+		// reading of such a file is wrong: four books in one real library read
+		// as ar-SA while also declaring en-US. Guessing which is right from
+		// metadata alone is not possible, so both are exposed and the
+		// disagreement is flagged for review rather than silently resolved.
 		Language:    extractFirstTagValue(metaBlock, "language"),
+		Languages:   extractAllTagValues(metaBlock, "language"),
 		Identifier:  identifier,
 		Identifiers: extractAllTagValues(metaBlock, "identifier"),
 		Publisher:   extractFirstTagValue(metaBlock, "publisher"),
 		Date:        extractFirstTagValue(metaBlock, "date"),
 		Description: extractFirstTagValue(metaBlock, "description"),
 		Subjects:    subjects,
-		Series:      extractMetaContentByName(metaBlock, "calibre:series"),
-		SeriesIndex: extractMetaContentByName(metaBlock, "calibre:series_index"),
+		Series:      seriesFromMetaBlock(metaBlock),
+		SeriesIndex: seriesIndexFromMetaBlock(metaBlock),
 	}, nil
 }
 
 func UpdateEPUBMetadata(epubPath string, update MetadataUpdate) (*EPUBMetadata, error) {
-	return rewriteEPUBOPF(epubPath, func(opf []byte) ([]byte, error) {
+	return rewriteEPUBOPFAllowingClears(epubPath, update.declaredTags(), func(opf []byte) ([]byte, error) {
 		return rewriteOPFMetadata(opf, update)
 	})
+}
+
+// declaredTags lists the fields this update speaks for, and is the only thing
+// that may remove an element -- in the writer and in the guard alike.
+//
+// It returns exactly what the caller declared. Both layers used to INFER it
+// from which fields arrived empty, and that inference was the bug: a caller
+// holding a partial record emptied everything it had not filled in, every one
+// of those fields looked deliberately cleared, and the guard stood down
+// precisely where it was needed. Four fields were destroyed on real books that
+// way.
+//
+// So removal is now something a caller has to ask for. A caller that says
+// nothing cannot delete anything, whatever it leaves empty -- the property
+// that matters for our own code, since every internal caller reads the file,
+// changes what it means to change, and writes it back. None of them populate
+// this; only the HTTP handlers do, from what the request actually contained.
+func (u MetadataUpdate) declaredTags() map[string]int {
+	if u.DeclaredTags == nil {
+		return map[string]int{}
+	}
+	return u.DeclaredTags
+}
+
+// DeclaredCount reports how many values the caller supplied for tag, and
+// whether it spoke for the field at all. Handlers use it to reject a
+// declaration that would leave a book with no author.
+func (u MetadataUpdate) DeclaredCount(tag string) (int, bool) {
+	n, ok := u.declaredTags()[tag]
+	return n, ok
+}
+
+// removes reports whether this update is allowed to take elements of tag away.
+func (u MetadataUpdate) removes(tag string) bool {
+	_, ok := u.declaredTags()[tag]
+	return ok
 }
 
 // UpdateEPUBSeries writes only the series fields, leaving every other piece of
@@ -218,8 +329,9 @@ func rewriteOPFSeries(opfContent []byte, series, seriesIndex string) ([]byte, er
 	// Copy first: setMetaNameContent appends, and metadataInner aliases the
 	// OPF buffer, so appending in place would overwrite the bytes that follow.
 	newInner := append([]byte(nil), metadataInner...)
-	newInner, _ = setMetaNameContent(newInner, "calibre:series", series, false)
-	newInner, _ = setMetaNameContent(newInner, "calibre:series_index", seriesIndex, false)
+	// UpdateEPUBSeries exists to set the series, so an empty name here is an
+	// unambiguous request to remove it.
+	newInner, _ = setEPUB3Collection(newInner, opfContent, series, seriesIndex, true, false)
 
 	result := make([]byte, 0, len(opfContent)-len(metadataInner)+len(newInner))
 	result = append(result, opfContent[:start]...)
@@ -267,6 +379,12 @@ func reusedHeader(f *zip.File) zip.FileHeader {
 // rewriteEPUBOPF rebuilds the EPUB with its OPF document passed through
 // rewrite, replacing the original atomically.
 func rewriteEPUBOPF(epubPath string, rewrite func([]byte) ([]byte, error)) (*EPUBMetadata, error) {
+	return rewriteEPUBOPFAllowingClears(epubPath, nil, rewrite)
+}
+
+// rewriteEPUBOPFAllowingClears rewrites the package document, refusing the swap
+// if any element was lost except in a field the caller deliberately emptied.
+func rewriteEPUBOPFAllowingClears(epubPath string, declared map[string]int, rewrite func([]byte) ([]byte, error)) (*EPUBMetadata, error) {
 	reader, err := zip.OpenReader(epubPath)
 	if err != nil {
 		return nil, err
@@ -343,7 +461,8 @@ func rewriteEPUBOPF(epubPath string, rewrite func([]byte) ([]byte, error)) (*EPU
 		return nil, err
 	}
 
-	if err := assertNoRewriteRegression(epubPath, tempPath); err != nil {
+	if err := assertNoRewriteRegression(epubPath, tempPath,
+		OPFOnly(opfPath, declared, "metadata write")); err != nil {
 		return nil, err
 	}
 	if err := preserveFileMode(epubPath, tempPath); err != nil {
@@ -454,27 +573,46 @@ func rewriteOPFMetadata(opfContent []byte, update MetadataUpdate) ([]byte, error
 	// depend on that.
 	newInner := append([]byte(nil), metadataInner...)
 
-	newInner, changed = setSingleTag(newInner, "title", update.Title, changed)
+	newInner, changed = setSingleTag(newInner, "title", update.Title, update.removes("title"), changed)
 	if len(update.Creators) > 0 {
 		newInner, changed = setPrimaryTagList(newInner, "creator", update.Creators, changed)
 	} else {
 		newInner, changed = setPrimaryTag(newInner, "creator", update.Creator, changed)
 	}
-	newInner, changed = setSingleTag(newInner, "language", update.Language, changed)
-	if len(update.Identifiers) > 0 {
+	newInner, changed = setSingleTag(newInner, "language", update.Language, update.removes("language"), changed)
+	switch {
+	case len(update.Identifiers) > 0:
 		newInner, changed = setPrimaryTagList(newInner, "identifier", update.Identifiers, changed)
-	} else {
+	case update.ReplaceIdentifierValue != "" && update.Identifier != "":
+		newInner, changed = setTagValueAt(newInner, "identifier",
+			update.ReplaceIdentifierValue, update.Identifier, changed)
+	default:
 		newInner, changed = setPrimaryTag(newInner, "identifier", update.Identifier, changed)
 	}
-	newInner, changed = setSingleTag(newInner, "publisher", update.Publisher, changed)
-	newInner, changed = setSingleTag(newInner, "date", update.Date, changed)
-	newInner, changed = setSingleTag(newInner, "description", update.Description, changed)
-	newInner, changed = setMultiTag(newInner, "subject", update.Subjects, changed)
-	newInner, changed = setMetaNameContent(newInner, "calibre:series", update.Series, changed)
-	newInner, changed = setMetaNameContent(newInner, "calibre:series_index", update.SeriesIndex, changed)
+	newInner, changed = setSingleTag(newInner, "publisher", update.Publisher, update.removes("publisher"), changed)
+	newInner, changed = setSingleTag(newInner, "date", update.Date, update.removes("date"), changed)
+	newInner, changed = setSingleTag(newInner, "description", update.Description, update.removes("description"), changed)
+	// setMultiTag replaces the whole dc:subject set, so it runs only when the
+	// caller actually supplied one. An update that never mentions subjects --
+	// a series edit, an enrichment, a cover write -- leaves them untouched
+	// instead of deleting every one.
+	if update.removes("subject") || len(update.Subjects) > 0 {
+		newInner, changed = setMultiTag(newInner, "subject", update.Subjects, changed)
+	}
+	// The series goes in the property EPUB 3.3 defines. Calibre's fields are
+	// read but never written, and never removed either: what is already in
+	// someone's file is theirs.
+	newInner, changed = setEPUB3Collection(newInner, opfContent,
+		update.Series, update.SeriesIndex, update.removes("series"), changed)
 
+	// Nothing needed writing. That is not a failure and it is certainly not a
+	// missing metadata section -- metadataInnerBlock found one above, or we
+	// would not be here. Returning the document unchanged makes a save that
+	// asks for what the file already says a no-op, which is what it is. It
+	// used to return "metadata section not found in OPF", so a write whose
+	// values all matched reported a 422 about a section that was right there.
 	if !changed {
-		return nil, errMetadataTagNotFound
+		return append([]byte(nil), opfContent...), nil
 	}
 
 	result := make([]byte, 0, len(opfContent)-len(metadataInner)+len(newInner))
@@ -499,31 +637,48 @@ func extractMetadataBlock(content []byte) ([]byte, error) {
 	return inner, err
 }
 
+// openTagAttrs matches the attribute run of a start tag that is NOT
+// self-closing.
+//
+// RE2 has no lookbehind, so "does not end in />" has to be expressed by what
+// the run may contain: any character that is neither > nor /, or a / that is
+// not followed by >. The plain `[^>]*` it replaces treated <dc:subject/> as an
+// opening tag, so every element pattern matched from there to the next
+// </dc:subject> and swallowed whatever lay between -- dc:identifier,
+// dc:language and dc:rights, in the book that exposed it. Reading such a file
+// gave one garbage value for a field, and writing to it would have replaced
+// those real elements with the new value. 335 books in a 3,824-book library
+// carry a self-closing Dublin Core element, 8.8% of them.
+//
+// With this, a self-closing element is invisible to the readers and the
+// writers alike, which is the right answer: it holds no value, and leaving it
+// strictly alone cannot lose anything.
+const openTagAttrs = `(?:[^>/]|/[^>])*`
+
+// elementRe matches one complete element -- start tag, text, end tag -- with
+// the given prefix ("dc:" or ""). Submatches are the start tag, the text and
+// the end tag.
+func elementRe(prefix, tag string) *regexp.Regexp {
+	name := prefix + regexp.QuoteMeta(tag)
+	return regexp.MustCompile(fmt.Sprintf(`(?is)(<%s\b%s>)(.*?)(</%s>)`, name, openTagAttrs, name))
+}
+
 func extractFirstTagValue(metadata []byte, tag string) string {
-	patterns := []*regexp.Regexp{
-		regexp.MustCompile(fmt.Sprintf(`(?is)<dc:%s\b[^>]*>(.*?)</dc:%s>`, regexp.QuoteMeta(tag), regexp.QuoteMeta(tag))),
-		regexp.MustCompile(fmt.Sprintf(`(?is)<%s\b[^>]*>(.*?)</%s>`, regexp.QuoteMeta(tag), regexp.QuoteMeta(tag))),
-	}
-	for _, re := range patterns {
+	for _, re := range []*regexp.Regexp{elementRe("dc:", tag), elementRe("", tag)} {
 		m := re.FindSubmatch(metadata)
-		if len(m) >= 2 {
-			return cleanXMLValue(string(m[1]))
+		if len(m) >= 3 {
+			return cleanXMLValue(string(m[2]))
 		}
 	}
 	return ""
 }
 
 func extractAllTagValues(metadata []byte, tag string) []string {
-	patterns := []*regexp.Regexp{
-		regexp.MustCompile(fmt.Sprintf(`(?is)<dc:%s\b[^>]*>(.*?)</dc:%s>`, regexp.QuoteMeta(tag), regexp.QuoteMeta(tag))),
-		regexp.MustCompile(fmt.Sprintf(`(?is)<%s\b[^>]*>(.*?)</%s>`, regexp.QuoteMeta(tag), regexp.QuoteMeta(tag))),
-	}
-
 	matches := make([][]byte, 0)
-	for _, re := range patterns {
+	for _, re := range []*regexp.Regexp{elementRe("dc:", tag), elementRe("", tag)} {
 		for _, m := range re.FindAllSubmatch(metadata, -1) {
-			if len(m) >= 2 {
-				matches = append(matches, m[1])
+			if len(m) >= 3 {
+				matches = append(matches, m[2])
 			}
 		}
 	}
@@ -574,6 +729,28 @@ func extractPreferredIdentifier(metadata []byte) string {
 	return first
 }
 
+// seriesFromMetaBlock reads the series, preferring the property EPUB 3.3
+// defines over Calibre's private convention.
+//
+// The standard field wins because it is the only one gopds writes. If Calibre
+// came first, a series written by this project would be invisible the moment
+// a stale calibre:series disagreed with it -- the edit would appear to do
+// nothing. Calibre's fields remain a source for the 847 books that carry only
+// them, and are never written and never removed.
+func seriesFromMetaBlock(metaBlock []byte) string {
+	if c := extractEPUB3Collection(metaBlock); c.Name != "" {
+		return c.Name
+	}
+	return extractMetaContentByName(metaBlock, "calibre:series")
+}
+
+func seriesIndexFromMetaBlock(metaBlock []byte) string {
+	if c := extractEPUB3Collection(metaBlock); c.Name != "" {
+		return c.Position
+	}
+	return extractMetaContentByName(metaBlock, "calibre:series_index")
+}
+
 func extractMetaContentByName(metadata []byte, name string) string {
 	re := regexp.MustCompile(`(?is)<(?:[a-zA-Z_][\w.-]*:)?meta\b([^>]*)/?>`)
 	matches := re.FindAllSubmatch(metadata, -1)
@@ -615,20 +792,21 @@ func cleanXMLValue(s string) string {
 	return strings.TrimSpace(html.UnescapeString(s))
 }
 
-func setSingleTag(metadata []byte, tag string, value string, changed bool) ([]byte, bool) {
+// setSingleTag writes value into the first dc:tag element, or appends one.
+//
+// remove says whether the caller declared this field cleared. Without it an
+// empty value means "the caller had nothing to say about this field" and the
+// element is left alone -- emptiness on its own is never an instruction to
+// delete, because callers arrive holding partial records and the old reading
+// of it destroyed real metadata.
+func setSingleTag(metadata []byte, tag string, value string, remove bool, changed bool) ([]byte, bool) {
 	value = strings.TrimSpace(value)
 	patterns := []struct {
 		re     *regexp.Regexp
 		prefix string
 	}{
-		{
-			re:     regexp.MustCompile(fmt.Sprintf(`(?is)(<dc:%s\b[^>]*>)(.*?)(</dc:%s>)`, regexp.QuoteMeta(tag), regexp.QuoteMeta(tag))),
-			prefix: "dc:" + tag,
-		},
-		{
-			re:     regexp.MustCompile(fmt.Sprintf(`(?is)(<%s\b[^>]*>)(.*?)(</%s>)`, regexp.QuoteMeta(tag), regexp.QuoteMeta(tag))),
-			prefix: tag,
-		},
+		{re: elementRe("dc:", tag), prefix: "dc:" + tag},
+		{re: elementRe("", tag), prefix: tag},
 	}
 
 	for _, p := range patterns {
@@ -637,8 +815,11 @@ func setSingleTag(metadata []byte, tag string, value string, changed bool) ([]by
 			continue
 		}
 
-		// An empty value means "remove this field".
+		// An empty value removes the field only when the caller said so.
 		if value == "" {
+			if !remove {
+				return metadata, changed
+			}
 			out := append([]byte(nil), metadata...)
 			for i := len(locs) - 1; i >= 0; i-- {
 				out = append(out[:locs[i][0]], out[locs[i][1]:]...)
@@ -646,13 +827,18 @@ func setSingleTag(metadata []byte, tag string, value string, changed bool) ([]by
 			return out, true
 		}
 
-		// Already correct, and no duplicate to clear away: touch nothing.
-		// Rewriting would cost the element its attributes and its position.
-		// dc:title in particular carries the id that EPUB3 <meta refines="#id">
-		// points at, and moving it to the end of the block dangles that
-		// reference.
-		if cleanXMLValue(string(metadata[locs[0][4]:locs[0][5]])) == value {
-			return metadata, changed
+		// Already correct: touch nothing. Rewriting would cost the element
+		// its attributes and its position. dc:title in particular carries the
+		// id that EPUB3 <meta refines="#id"> points at, and moving it to the
+		// end of the block dangles that reference.
+		//
+		// Every element is checked, not just the first. A file with two
+		// dc:date elements whose preferred value is the second one would
+		// otherwise have the first overwritten and its value destroyed.
+		for _, l := range locs {
+			if cleanXMLValue(string(metadata[l[4]:l[5]])) == value {
+				return metadata, changed
+			}
 		}
 
 		// Rewrite only the FIRST element's text, keeping its open tag, and
@@ -693,18 +879,30 @@ func setSingleTag(metadata []byte, tag string, value string, changed bool) ([]by
 // genuinely want a single-valued field removed use setSingleTag.
 func setPrimaryTag(metadata []byte, tag string, value string, changed bool) ([]byte, bool) {
 	value = strings.TrimSpace(value)
-	patterns := []*regexp.Regexp{
-		regexp.MustCompile(fmt.Sprintf(`(?is)(<dc:%s\b[^>]*>)(.*?)(</dc:%s>)`, regexp.QuoteMeta(tag), regexp.QuoteMeta(tag))),
-		regexp.MustCompile(fmt.Sprintf(`(?is)(<%s\b[^>]*>)(.*?)(</%s>)`, regexp.QuoteMeta(tag), regexp.QuoteMeta(tag))),
-	}
+	patterns := []*regexp.Regexp{elementRe("dc:", tag), elementRe("", tag)}
 
 	for _, re := range patterns {
-		loc := re.FindSubmatchIndex(metadata)
-		if loc == nil {
+		locs := re.FindAllSubmatchIndex(metadata, -1)
+		if len(locs) == 0 {
 			continue
 		}
+		loc := locs[0]
 		if value == "" {
 			return metadata, changed
+		}
+		// The document already declares this value somewhere: touch nothing.
+		//
+		// Without this, a field whose primary value is chosen by preference
+		// rather than by position destroys another element. dc:identifier is
+		// the case: extraction prefers the ISBN, which is rarely the first
+		// element, so writing it into the first element overwrote whatever
+		// lived there -- usually the uuid that <package unique-identifier>
+		// points at. 11 of every 100 books in a real library could not be
+		// saved at all because the guard, correctly, refused the result.
+		for _, l := range locs {
+			if cleanXMLValue(string(metadata[l[4]:l[5]])) == value {
+				return metadata, changed
+			}
 		}
 		escaped, _ := xmlEscape(value)
 		// loc[4]:loc[5] spans the inner text of the first match, so the open
@@ -738,6 +936,47 @@ func setPrimaryTag(metadata []byte, tag string, value string, changed bool) ([]b
 //
 // A caller that round-trips the parsed list back in unchanged therefore gets a
 // no-op, not a rewrite.
+// setTagValueAt rewrites the one element holding oldValue, leaving the element
+// count and every other element exactly as they were. If no element holds
+// oldValue a new element is appended rather than an existing one overwritten:
+// adding cannot lose anything.
+func setTagValueAt(metadata []byte, tag, oldValue, newValue string, changed bool) ([]byte, bool) {
+	oldValue = strings.TrimSpace(oldValue)
+	newValue = strings.TrimSpace(newValue)
+	if newValue == "" || oldValue == newValue {
+		return metadata, changed
+	}
+
+	for _, p := range []struct {
+		re     *regexp.Regexp
+		prefix string
+	}{
+		{re: elementRe("dc:", tag), prefix: "dc:" + tag},
+		{re: elementRe("", tag), prefix: tag},
+	} {
+		locs := p.re.FindAllSubmatchIndex(metadata, -1)
+		if len(locs) == 0 {
+			continue
+		}
+		for _, l := range locs {
+			if cleanXMLValue(string(metadata[l[4]:l[5]])) != oldValue {
+				continue
+			}
+			esc, _ := xmlEscape(newValue)
+			out := append([]byte(nil), metadata...)
+			tail := append([]byte(nil), out[l[5]:]...)
+			out = append(out[:l[4]], esc...)
+			out = append(out, tail...)
+			return out, true
+		}
+		esc, _ := xmlEscape(newValue)
+		return append(metadata, []byte("\n<"+p.prefix+">"+esc+"</"+p.prefix+">")...), true
+	}
+
+	esc, _ := xmlEscape(newValue)
+	return append(metadata, []byte("\n<dc:"+tag+">"+esc+"</dc:"+tag+">")...), true
+}
+
 func setPrimaryTagList(metadata []byte, tag string, values []string, changed bool) ([]byte, bool) {
 	cleaned := make([]string, 0, len(values))
 	seen := map[string]struct{}{}
@@ -760,8 +999,8 @@ func setPrimaryTagList(metadata []byte, tag string, values []string, changed boo
 		re     *regexp.Regexp
 		prefix string
 	}{
-		{re: regexp.MustCompile(fmt.Sprintf(`(?is)(<dc:%s\b[^>]*>)(.*?)(</dc:%s>)`, regexp.QuoteMeta(tag), regexp.QuoteMeta(tag))), prefix: "dc:" + tag},
-		{re: regexp.MustCompile(fmt.Sprintf(`(?is)(<%s\b[^>]*>)(.*?)(</%s>)`, regexp.QuoteMeta(tag), regexp.QuoteMeta(tag))), prefix: tag},
+		{re: elementRe("dc:", tag), prefix: "dc:" + tag},
+		{re: elementRe("", tag), prefix: tag},
 	}
 
 	for _, p := range patterns {
@@ -820,41 +1059,94 @@ func setPrimaryTagList(metadata []byte, tag string, values []string, changed boo
 	}
 	return metadata, true
 }
-func setMultiTag(metadata []byte, tag string, values []string, changed bool) ([]byte, bool) {
-	prefix := "dc:" + tag
-	dcRe := regexp.MustCompile(fmt.Sprintf(`(?is)<dc:%s\b[^>]*>.*?</dc:%s>`, regexp.QuoteMeta(tag), regexp.QuoteMeta(tag)))
-	plainRe := regexp.MustCompile(fmt.Sprintf(`(?is)<%s\b[^>]*>.*?</%s>`, regexp.QuoteMeta(tag), regexp.QuoteMeta(tag)))
-	if dcRe.Match(metadata) {
-		metadata = dcRe.ReplaceAll(metadata, []byte(""))
-		changed = true
-	}
-	if plainRe.Match(metadata) {
-		metadata = plainRe.ReplaceAll(metadata, []byte(""))
-		prefix = tag
-		changed = true
-	}
 
+// setMultiTag reconciles a set-valued field -- dc:subject -- with the values
+// the caller supplied.
+//
+// It keeps the element already holding each wanted value, open tag and all,
+// deletes the ones whose value is gone, and appends only what is new. It used
+// to delete every element and rebuild them bare, which cost the survivors
+// their opf:scheme and id attributes; 6 books in a 3,824-book library carry
+// attributes on dc:subject, and losing them is a silent downgrade the write
+// guard now refuses.
+func setMultiTag(metadata []byte, tag string, values []string, changed bool) ([]byte, bool) {
 	cleaned := make([]string, 0, len(values))
-	seen := map[string]struct{}{}
+	want := map[string]struct{}{}
 	for _, v := range values {
 		v = strings.TrimSpace(v)
 		if v == "" {
 			continue
 		}
-		if _, ok := seen[v]; ok {
+		if _, dup := want[v]; dup {
 			continue
 		}
-		seen[v] = struct{}{}
+		want[v] = struct{}{}
 		cleaned = append(cleaned, v)
 	}
 
-	for _, v := range cleaned {
-		escaped, _ := xmlEscape(v)
-		metadata = append(metadata, []byte("\n<"+prefix+">"+escaped+"</"+prefix+">")...)
-		changed = true
+	patterns := []struct {
+		re     *regexp.Regexp
+		prefix string
+	}{
+		{re: elementRe("dc:", tag), prefix: "dc:" + tag},
+		{re: elementRe("", tag), prefix: tag},
 	}
 
-	return metadata, changed
+	for _, p := range patterns {
+		locs := p.re.FindAllSubmatchIndex(metadata, -1)
+		if len(locs) == 0 {
+			continue
+		}
+
+		// The first element holding each wanted value survives. A second
+		// element repeating a value is a duplicate and goes.
+		keep := make([]bool, len(locs))
+		kept := map[string]struct{}{}
+		for i, l := range locs {
+			v := cleanXMLValue(string(metadata[l[4]:l[5]]))
+			if _, wanted := want[v]; !wanted {
+				continue
+			}
+			if _, dup := kept[v]; dup {
+				continue
+			}
+			kept[v] = struct{}{}
+			keep[i] = true
+		}
+
+		// The file already says exactly this: touch nothing. Rewriting would
+		// cost these elements their attributes and their position for no gain.
+		if len(kept) == len(cleaned) && len(kept) == len(locs) {
+			return metadata, changed
+		}
+
+		out := append([]byte(nil), metadata...)
+		for i := len(locs) - 1; i >= 0; i-- {
+			if keep[i] {
+				continue
+			}
+			out = append(out[:locs[i][0]], out[locs[i][1]:]...)
+		}
+		// Only genuinely new values need an element; there is no open tag to
+		// inherit for those, so a bare one is correct.
+		for _, v := range cleaned {
+			if _, already := kept[v]; already {
+				continue
+			}
+			esc, _ := xmlEscape(v)
+			out = append(out, []byte("\n<"+p.prefix+">"+esc+"</"+p.prefix+">")...)
+		}
+		return out, true
+	}
+
+	if len(cleaned) == 0 {
+		return metadata, changed
+	}
+	for _, v := range cleaned {
+		esc, _ := xmlEscape(v)
+		metadata = append(metadata, []byte("\n<dc:"+tag+">"+esc+"</dc:"+tag+">")...)
+	}
+	return metadata, true
 }
 
 func setMetaNameContent(metadata []byte, name, value string, changed bool) ([]byte, bool) {
@@ -892,6 +1184,9 @@ type Scanner struct {
 	// seen holds every EPUB path the last Start walked, changed or not, so
 	// a full rebuild can tell which rows no longer have a file.
 	seen map[string]struct{}
+	// moved recognises a file that has moved within the library, built once
+	// per scan. See relink.go.
+	moved *movedBookIndex
 }
 
 func New(db *database.DB) *Scanner {
@@ -915,6 +1210,14 @@ func (s *Scanner) Start(root string) error {
 	categorySource := resolveCategorySource()
 
 	stats := scanStats{}
+
+	// Read every recorded path once, so a file found somewhere new can be
+	// recognised as a book that moved rather than indexed as a new one.
+	if rows, err := s.db.AllBookPaths(); err != nil {
+		log.Printf("⚠  could not read existing paths, moves will look like new books: %v", err)
+	} else {
+		s.moved = newMovedBookIndex(rows)
+	}
 
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -958,6 +1261,12 @@ func (s *Scanner) Start(root string) error {
 		log.Printf("Avg Quality:        %d/100", stats.QualitySum/stats.Rescanned)
 	}
 	log.Printf("-------------------------------\n")
+
+	// The cache is derived data in the same directory as the database, and an
+	// install moved or restored without it serves a full catalogue with almost
+	// no artwork. That reads as a broken library, so say it here rather than
+	// leaving it to be noticed in the UI.
+	WarnIfCoverCacheLooksLost(s.db)
 
 	return nil
 }
@@ -1095,16 +1404,22 @@ func SaveCover(epubPath string, bookID int) error {
 	}
 	defer reader.Close()
 
-	// Pick the best artwork the EPUB actually contains, judged on shape and
-	// size rather than on filename order. A sibling cover.jpg is used only when
-	// it beats what is inside the book: those files are frequently a single
+	// What the book says its cover is, falling back to shape and size only
+	// when it says nothing usable. See cover_choice.go: deciding this on
+	// geometry alone served the title page of Insidious and back-matter
+	// advertisements on hundreds of other books.
+	//
+	// A sibling cover.jpg is used only when it beats what is inside the book,
+	// and never against a declaration: those files are frequently a single
 	// shared image copied across an author's whole directory tree, and are
 	// often lower resolution than the real embedded cover.
-	best, bestScore := bestCoverInEPUB(reader.File)
+	pick := chooseCoverInEPUB(reader.File)
+	best, bestScore := pick.File, pick.Score
 
+	declaredInBook := best != nil && pick.Rule != "best shape and size"
 	localCoverPath := filepath.Join(filepath.Dir(epubPath), "cover.jpg")
 	if info, statErr := os.Stat(localCoverPath); statErr == nil && !info.IsDir() {
-		if raw, readErr := os.ReadFile(localCoverPath); readErr == nil {
+		if raw, readErr := os.ReadFile(localCoverPath); readErr == nil && !declaredInBook {
 			if cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(raw)); cfgErr == nil {
 				sibScore := normalize.CoverScore("cover.jpg", cfg.Width, cfg.Height)
 				if sibScore > 0 && sibScore >= bestScore {
@@ -1214,7 +1529,7 @@ func ListCoverOptions(epubPath string) ([]CoverOption, error) {
 	}
 
 	opfDir := filepath.Dir(opfPath)
-	currentCoverPath := detectCurrentCoverZipPath(opf, opfDir)
+	declaredPath := declaredCoverZipPath(opf, opfDir)
 
 	all := make([]CoverOption, 0, 12)
 	suitable := make([]CoverOption, 0, 8)
@@ -1245,7 +1560,8 @@ func ListCoverOptions(epubPath string) ([]CoverOption, error) {
 			MediaType: mt,
 			Width:     cfg.Width,
 			Height:    cfg.Height,
-			IsCurrent: zipPath == currentCoverPath,
+			Declared:  zipPath == declaredPath,
+			Digest:    digestBytes(raw),
 		}
 		all = append(all, opt)
 		if isSuitableCoverDimension(cfg.Width, cfg.Height) {
@@ -1336,37 +1652,6 @@ func isSuitableCoverDimension(width, height int) bool {
 	}
 	ratio := float64(width) / float64(height)
 	return ratio >= 0.55 && ratio <= 0.85
-}
-
-func detectCurrentCoverZipPath(opf OPF, opfDir string) string {
-	for _, item := range opf.Manifest {
-		p := normalizeZipPath(filepath.Join(opfDir, item.Href))
-		if isPreferredCoverFilename(p) {
-			return p
-		}
-	}
-
-	for _, item := range opf.Manifest {
-		if strings.Contains(strings.ToLower(item.Properties), "cover-image") {
-			return normalizeZipPath(filepath.Join(opfDir, item.Href))
-		}
-	}
-
-	var coverID string
-	for _, m := range opf.Meta {
-		if strings.EqualFold(strings.TrimSpace(m.Name), "cover") {
-			coverID = strings.TrimSpace(m.Content)
-			break
-		}
-	}
-	if coverID != "" {
-		for _, item := range opf.Manifest {
-			if strings.TrimSpace(item.ID) == coverID {
-				return normalizeZipPath(filepath.Join(opfDir, item.Href))
-			}
-		}
-	}
-	return ""
 }
 
 func encodeImageForMediaType(img image.Image, mediaType, targetPath string) ([]byte, error) {
@@ -1612,7 +1897,7 @@ func metaContentByName(opf *OPF, name string) string {
 // call this, so a book scored during a scan and a book rescored after manual
 // edits are judged by exactly the same rules.
 func ScoreBook(book database.Book, bookID int, identifier, series, seriesIndex,
-	authorFlag, titleFlag string) normalize.QualityResult {
+	authorFlag, titleFlag string, languages []string) normalize.QualityResult {
 	cw, ch := normalize.CoverDimensions(coverCachePath(bookID))
 	return normalize.Score(normalize.QualityInput{
 		Title:       book.Title,
@@ -1627,6 +1912,7 @@ func ScoreBook(book database.Book, bookID int, identifier, series, seriesIndex,
 		CoverHeight: ch,
 		AuthorFlag:  authorFlag,
 		TitleFlag:   titleFlag,
+		Languages:   languages,
 	})
 }
 
@@ -1641,7 +1927,9 @@ func RescoreBook(book database.Book, epubPath string) normalize.QualityResult {
 	authorFlag := ""
 	titleFlag := ""
 
+	var languages []string
 	if live, err := ExtractLiveMetadata(epubPath); err == nil && live != nil {
+		languages = live.Languages
 		identifier = ISBNFromString(live.Identifier)
 		series = live.Series
 		seriesIndex = live.SeriesIndex
@@ -1654,7 +1942,7 @@ func RescoreBook(book database.Book, epubPath string) normalize.QualityResult {
 		seriesIndex = titleRes.SeriesIndex
 	}
 
-	return ScoreBook(book, book.ID, identifier, series, seriesIndex, authorFlag, titleFlag)
+	return ScoreBook(book, book.ID, identifier, series, seriesIndex, authorFlag, titleFlag, languages)
 }
 
 // authorFromLibraryPath returns the author implied by the library layout,
@@ -1687,13 +1975,37 @@ type opfIntegrity struct {
 	uniqueID        string
 	uniqueIDRsolves bool
 	liveRefines     map[string]struct{}
-	counts          map[string]int
-	attributed      map[string]int
+	// refinesSeen is every id a <meta refines="#id"> points at, resolving or
+	// not. idsPresent is every id the document declares. Together they tell a
+	// refines that was orphaned apart from one that was removed along with
+	// the element it refined.
+	refinesSeen map[string]struct{}
+	idsPresent  map[string]struct{}
+	counts      map[string]int
+	attributed  map[string]int
+	// values holds each element's text so a rewrite that keeps the count but
+	// loses a value is still caught -- an element overwritten from another's
+	// text duplicates one value and silently drops another.
+	values map[string][]string
 }
 
-// integrityTags are the elements whose loss actually costs the reader
-// something: contributors, identifiers and titles.
-var integrityTags = []string{"title", "creator", "identifier"}
+// integrityTags are the elements a write must not quietly destroy.
+//
+// This was once {title, creator, identifier} -- the three fields a bug had
+// already been found in. Choosing it that way was the mistake: a guard scoped
+// to known damage cannot catch the next bug by construction, and it did not. A
+// release shipped with that guard and still deleted dc:date from 56 books,
+// dc:language from 12 (leaving seven English novels tagged ar-SA) and
+// paragraphs of dc:description from three, because none of those fields were
+// looked at.
+//
+// So it is the whole Dublin Core set now, not a shortlist. A field a write can
+// reach is a field the guard checks.
+var integrityTags = []string{
+	"title", "creator", "contributor", "identifier", "description", "language",
+	"date", "publisher", "subject", "rights", "source", "type", "format",
+	"relation", "coverage",
+}
 
 var (
 	opfPackageRe     = regexp.MustCompile(`(?is)<package\b[^>]*>`)
@@ -1704,13 +2016,38 @@ var (
 	opfAttributedEls = regexp.MustCompile(`(?i)^<[^>]*\s(?:opf:)?(?:scheme|role|file-as|id)=`)
 )
 
+// added counts the distinct values present after a write that were not there
+// before -- the elements that cannot have inherited an open tag.
+func added(before, after []string) int {
+	had := map[string]struct{}{}
+	for _, v := range before {
+		had[v] = struct{}{}
+	}
+	seen := map[string]struct{}{}
+	n := 0
+	for _, v := range after {
+		if _, ok := had[v]; ok {
+			continue
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		n++
+	}
+	return n
+}
+
 func summariseOPF(doc []byte) opfIntegrity {
 	s := opfIntegrity{
 		metadataClosed: opfMetaCloseRe.Match(doc),
 		wellFormed:     wellFormedXML(doc),
 		liveRefines:    map[string]struct{}{},
+		refinesSeen:    map[string]struct{}{},
+		idsPresent:     map[string]struct{}{},
 		counts:         map[string]int{},
 		attributed:     map[string]int{},
+		values:         map[string][]string{},
 	}
 
 	ids := map[string]struct{}{}
@@ -1731,20 +2068,27 @@ func summariseOPF(doc []byte) opfIntegrity {
 
 	// Only refines that resolved are recorded: one that already dangled is
 	// pre-existing damage, not ours to answer for.
+	for id := range ids {
+		s.idsPresent[id] = struct{}{}
+	}
 	for _, m := range opfRefinesRe.FindAllSubmatch(doc, -1) {
 		ref := string(m[1])
+		s.refinesSeen[ref] = struct{}{}
 		if _, ok := ids[ref]; ok {
 			s.liveRefines[ref] = struct{}{}
 		}
 	}
 
 	for _, tag := range integrityTags {
-		re := regexp.MustCompile(fmt.Sprintf(`(?is)<(?:dc:)?%s\b[^>]*>.*?</(?:dc:)?%s>`,
-			regexp.QuoteMeta(tag), regexp.QuoteMeta(tag)))
+		re := regexp.MustCompile(fmt.Sprintf(`(?is)<(?:dc:)?%s\b%s>.*?</(?:dc:)?%s>`,
+			regexp.QuoteMeta(tag), openTagAttrs, regexp.QuoteMeta(tag)))
 		for _, el := range re.FindAll(doc, -1) {
 			s.counts[tag]++
 			if opfAttributedEls.Match(el) {
 				s.attributed[tag]++
+			}
+			if v := cleanXMLValue(string(stripTags(el))); v != "" {
+				s.values[tag] = append(s.values[tag], v)
 			}
 		}
 	}
@@ -1753,30 +2097,110 @@ func summariseOPF(doc []byte) opfIntegrity {
 
 // regressionAgainst reports what the rewrite destroyed, or nil if the document
 // is no worse than before.
-func (after opfIntegrity) regressionAgainst(before opfIntegrity) error {
+func (after opfIntegrity) regressionAgainst(before opfIntegrity, declared map[string]int) error {
 	if before.metadataClosed && !after.metadataClosed {
 		return fmt.Errorf("</metadata> was lost: the OPF is truncated")
 	}
 	if before.uniqueIDRsolves && !after.uniqueIDRsolves {
 		return fmt.Errorf("package unique-identifier %q no longer resolves to a dc:identifier", before.uniqueID)
 	}
-	var broken []string
+	// A <meta refines="#id"> that points at nothing is corruption: that is
+	// what dc:title losing its id does, and it is what this check was added
+	// for. It is NOT corruption for a refinement to disappear along with the
+	// element it refined -- clearing a series takes the collection and its
+	// collection-type and group-position away together, and the old rule read
+	// that legitimate pair as damage and refused the write.
+	// Only orphans this write CREATED. A book that arrives with a refines
+	// already pointing at nothing must stay editable: the contract is no
+	// worse than before, not valid, so a pre-existing fault cannot make a
+	// file permanently read-only.
+	wasOrphan := func(ref string) bool {
+		if _, seen := before.refinesSeen[ref]; !seen {
+			return false
+		}
+		_, resolved := before.idsPresent[ref]
+		return !resolved
+	}
+	var orphaned []string
+	for ref := range after.refinesSeen {
+		if _, ok := after.idsPresent[ref]; ok {
+			continue
+		}
+		if wasOrphan(ref) {
+			continue
+		}
+		orphaned = append(orphaned, ref)
+	}
+	if len(orphaned) > 0 {
+		sort.Strings(orphaned)
+		return fmt.Errorf("meta refines point at nothing: %s", strings.Join(orphaned, ", "))
+	}
+	var stripped []string
 	for ref := range before.liveRefines {
-		if _, ok := after.liveRefines[ref]; !ok {
-			broken = append(broken, ref)
+		if _, ok := after.liveRefines[ref]; ok {
+			continue
+		}
+		// Gone, and the element it refined is still here: a refinement was
+		// deleted off a surviving element, which loses metadata.
+		if _, stillThere := after.idsPresent[ref]; stillThere {
+			stripped = append(stripped, ref)
 		}
 	}
-	if len(broken) > 0 {
-		sort.Strings(broken)
-		return fmt.Errorf("meta refines no longer resolve: %s", strings.Join(broken, ", "))
+	if len(stripped) > 0 {
+		sort.Strings(stripped)
+		return fmt.Errorf("meta refines were removed from elements that are still present: %s", strings.Join(stripped, ", "))
 	}
 	for _, tag := range integrityTags {
+		floor, spokenFor := declared[tag]
 		if after.counts[tag] < before.counts[tag] {
-			return fmt.Errorf("dc:%s count dropped from %d to %d", tag, before.counts[tag], after.counts[tag])
+			// Elements went away. That is damage unless the caller supplied
+			// this field's value itself, and even then only down to the
+			// number of values it supplied: a request replacing three
+			// subjects with one may leave one, not none.
+			if !spokenFor {
+				return fmt.Errorf("dc:%s count dropped from %d to %d", tag, before.counts[tag], after.counts[tag])
+			}
+			if after.counts[tag] < floor {
+				return fmt.Errorf("dc:%s count dropped from %d to %d, below the %d value(s) the caller asked for",
+					tag, before.counts[tag], after.counts[tag], floor)
+			}
 		}
-		if after.attributed[tag] < before.attributed[tag] {
-			return fmt.Errorf("dc:%s elements carrying attributes dropped from %d to %d (opf:scheme, opf:role, file-as or id was stripped)",
-				tag, before.attributed[tag], after.attributed[tag])
+		// Attributes are not the caller's to discard. A declaration lets
+		// elements go, and a value that is genuinely new has no open tag to
+		// inherit, so the bar is the number of elements that were already
+		// there and stayed -- every one of which must still carry what it
+		// came with. Exempting declared tags from this outright would have
+		// been a hole in 3,070 books for dc:creator and 3,694 for
+		// dc:identifier, which is where opf:role, opf:scheme and file-as live.
+		//
+		// What this cannot see: a declared write that replaces EVERY value at
+		// once has no surviving element to measure, so attribute loss on it
+		// is invisible here. The writers reuse each element's open tag, and
+		// TestASubjectEditKeepsTheAttributesOfSurvivingSubjects holds them to
+		// it directly.
+		allowed := before.attributed[tag]
+		if spokenFor {
+			if settled := after.counts[tag] - added(before.values[tag], after.values[tag]); settled < allowed {
+				allowed = settled
+			}
+		}
+		if after.attributed[tag] < allowed {
+			return fmt.Errorf("dc:%s elements carrying attributes dropped from %d to %d, below the %d that should have survived (opf:scheme, opf:role, file-as or id was stripped)",
+				tag, before.attributed[tag], after.attributed[tag], allowed)
+		}
+		// A rewrite legitimately changes an element's text -- normalizing a
+		// title, canonicalizing an author, replacing a blurb -- so a value
+		// disappearing is not in itself damage. What is damage is DISTINCT
+		// values collapsing while the element count holds: that means one
+		// element was overwritten from another's text, duplicating one value
+		// and losing another.
+		if after.counts[tag] == before.counts[tag] {
+			if d := distinct(after.values[tag]); d < distinct(before.values[tag]) {
+				if gone := firstMissing(before.values[tag], after.values[tag]); gone != "" {
+					return fmt.Errorf("dc:%s collapsed to %d distinct value(s) and no longer contains %q",
+						tag, d, truncateForError(gone))
+				}
+			}
 		}
 	}
 	// Last, so a more specific diagnosis above wins.
@@ -1822,7 +2246,20 @@ func readOPFFromEPUB(epubPath string) ([]byte, error) {
 // server stripped opf:scheme and dc:title ids from 446 books in a real library
 // before anyone noticed. The cost of this check is one extra OPF parse per
 // write; the cost of not having it was a day of repair work.
-func assertNoRewriteRegression(originalPath, rewrittenPath string) error {
+func assertNoRewriteRegression(originalPath, rewrittenPath string, intent WriteIntent) error {
+	// Total invariance comes first: a write that touched an entry it never
+	// declared is refused before anything is asked about metadata. This is the
+	// check that does not depend on anyone having predicted the bug.
+	if err := assertOnlyIntendedEntriesChanged(originalPath, rewrittenPath, intent); err != nil {
+		return fmt.Errorf("refusing to write %s: %w", filepath.Base(originalPath), err)
+	}
+	return assertMetadataNotDegraded(originalPath, rewrittenPath, intent.DeclaredTags)
+}
+
+// assertMetadataNotDegraded keeps the Dublin Core checks, which say something
+// total invariance cannot: the package document is the one entry a metadata
+// write is allowed to change, so its contents still need their own rules.
+func assertMetadataNotDegraded(originalPath, rewrittenPath string, declared map[string]int) error {
 	beforeDoc, err := readOPFFromEPUB(originalPath)
 	if err != nil {
 		// An unreadable original means there is no baseline to protect, and
@@ -1833,7 +2270,7 @@ func assertNoRewriteRegression(originalPath, rewrittenPath string) error {
 	if err != nil {
 		return fmt.Errorf("rewritten EPUB is unreadable, refusing to replace the original: %w", err)
 	}
-	if err := summariseOPF(afterDoc).regressionAgainst(summariseOPF(beforeDoc)); err != nil {
+	if err := summariseOPF(afterDoc).regressionAgainst(summariseOPF(beforeDoc), declared); err != nil {
 		return fmt.Errorf("refusing to write %s: %w", filepath.Base(originalPath), err)
 	}
 	return nil
@@ -1879,6 +2316,15 @@ func (s *Scanner) indexBookTx(tx *sql.Tx, realPath, path string, info fs.FileInf
 		log.Printf("❌ Error relinking %s: %v", path, err)
 	} else if moved {
 		stats.Relinked++
+	} else if s.moved != nil {
+		// Or a book that moved WITHIN the library, which changes the relative
+		// path the check above keys on. A renamed author folder is the common
+		// case and it used to retire the book's id.
+		if relinked, err := s.relinkMovedWithinLibrary(tx, s.moved, relPath, path); err != nil {
+			log.Printf("❌ Error relinking moved book %s: %v", path, err)
+		} else if relinked {
+			stats.Relinked++
+		}
 	}
 	stats.Rescanned++
 
@@ -1910,11 +2356,11 @@ func (s *Scanner) indexBookTx(tx *sql.Tx, realPath, path string, info fs.FileInf
 	// "Jonathan Kellerman - [Alex Delaware 01] - When the Bough Breaks"
 	// yields no series until the author is out of the way.
 	rawTitle := normalize.StripAuthorFromTitle(meta.Title, authorRes.Value)
-	// Calibre and friends record the series in <meta name="calibre:series">.
-	// Prefer that over anything parsed out of the title.
-	titleRes := normalize.Title(rawTitle,
-		metaContentByName(meta, "calibre:series"),
-		metaContentByName(meta, "calibre:series_index"))
+	// The series the book records beats anything parsed out of the title.
+	// meta.Series is the EPUB 3 collection when there is one and Calibre's
+	// field otherwise -- the same order the editor reads -- so a series
+	// written through the editor reaches the catalogue.
+	titleRes := normalize.Title(rawTitle, meta.Series, meta.SeriesIndex)
 	if rawTitle != meta.Title {
 		titleRes.Changed = true
 	}
@@ -1945,7 +2391,7 @@ func (s *Scanner) indexBookTx(tx *sql.Tx, realPath, path string, info fs.FileInf
 	}
 
 	q := ScoreBook(book, int(id), identifierFromOPF(meta),
-		titleRes.Series, titleRes.SeriesIndex, authorRes.Flag, titleRes.Flag)
+		titleRes.Series, titleRes.SeriesIndex, authorRes.Flag, titleRes.Flag, meta.Languages)
 	stats.QualitySum += q.Score
 	flags := normalize.FlagsString(q.Flags)
 	if flags != "" {
@@ -2240,4 +2686,46 @@ func wellFormedXML(doc []byte) bool {
 			return err == io.EOF
 		}
 	}
+}
+
+// stripTags removes markup so an element's text can be compared.
+func stripTags(el []byte) []byte {
+	return regexp.MustCompile(`<[^>]+>`).ReplaceAll(el, nil)
+}
+
+// firstMissing returns a value present in before and absent from after.
+//
+// Multiplicity counts: a file holding the same value twice that comes back
+// holding it once has lost an element, even though the value still appears.
+func firstMissing(before, after []string) string {
+	remaining := map[string]int{}
+	for _, v := range after {
+		remaining[v]++
+	}
+	for _, v := range before {
+		if remaining[v] > 0 {
+			remaining[v]--
+			continue
+		}
+		return v
+	}
+	return ""
+}
+
+// truncateForError keeps a description paragraph from filling the log.
+func truncateForError(v string) string {
+	const max = 60
+	if len(v) <= max {
+		return v
+	}
+	return v[:max] + "..."
+}
+
+// distinct counts unique values.
+func distinct(vals []string) int {
+	seen := map[string]struct{}{}
+	for _, v := range vals {
+		seen[v] = struct{}{}
+	}
+	return len(seen)
 }

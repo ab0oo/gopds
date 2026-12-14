@@ -184,9 +184,45 @@ much rather hear about it than have it happen quietly.
   importer can drive it over a webhook -- including keeping a book's id across a
   rename. See
   [Keeping in step with an external importer](#keeping-in-step-with-an-external-importer).
+- **Series is written as an EPUB 3.3 collection, never as a Calibre field.**
+
+  ```xml
+  <meta property="belongs-to-collection" id="…">The Stormlight Archive</meta>
+  <meta refines="#…" property="collection-type">series</meta>
+  <meta refines="#…" property="group-position">3</meta>
+  ```
+
+  `<meta name="calibre:series">` is one reader's private convention, not part
+  of any specification, and gopds used to write it. It is still **read** --
+  847 books in one library carry only those fields -- and it is never written
+  and never removed: what is already in your file is yours. An existing
+  collection keeps its id, because `<meta refines="#id">` points at it. The
+  standard field wins on read, since it is the only one written; otherwise an
+  edit would vanish behind a stale Calibre value. The same rule holds for sort
+  names: gopds maintains `opf:file-as` and the EPUB 3 `file-as` refinement and
+  leaves `calibre:title_sort` alone.
+- Series lookup from two sources:
+  - **Wikidata**, asking both directions of the link. Membership is recorded as
+    `P179` on the book or `P527` on the series and the two are not kept
+    reciprocal, so asking only for `P179` missed series that are plainly there
+    -- David Weber's Safehold among them. A suggestion is only offered when an
+    author matches on the book or the series, or when Wikidata classifies the
+    series as a book series; a title search otherwise returns television
+    seasons and, for *Bones*, a bouillon.
+  - **The books' own names.** `GET /api/admin/series/from-names` reports every
+    series the library's filenames imply, grouped and in reading order, and
+    writes nothing. Of 2,654 books with no series recorded in one library, 171
+    name one themselves: `[Lucky's Marines 01]`, `(Dragonriders of Pern - 2)`,
+    `The History of Middle-earth Vol-7`, `Zodiac Academy 6:`. Every pattern
+    requires the name and the number to be structurally separated, because a
+    wrong series written across a shelf is worse than none -- `1920:
+    America's Great War` and `Stone Cold (161)` are left alone.
 - Authenticated admin editing:
-  - Live EPUB metadata edit/write, as a full replace (`PUT`) or a partial edit
-    (`PATCH`) that only touches the fields you send
+  - Live EPUB metadata edit/write via `PUT` or `PATCH`, both of which touch
+    only the fields you send
+  - Co-authors are shown and editable: the author box holds the whole
+    contributor list, semicolon-separated, and metadata lookups bring across
+    every author the source names rather than just the first
   - Repeated metadata fields are preserved: co-authors and secondary
     identifiers survive an edit to the primary one
   - Every write can be previewed with `"dry_run": true`, and every write
@@ -214,6 +250,19 @@ much rather hear about it than have it happen quietly.
     file's permission bits
 - Scanner modes:
   - Incremental rescan (changed/new books only, based on file mod time)
+  - A book that moves keeps its id. Review state, locks and download links
+    all hang off the book id, so a file found at a new path is matched back to
+    its existing row rather than indexed as a new book -- whether the whole
+    library moved to a different mount or an author folder was renamed
+    underneath it. The match needs at least the book's own directory and
+    filename to agree, needs to be unambiguous, and needs the old file to be
+    genuinely gone; a copy left in place gets its own row, and several
+    candidates mean the file is indexed as new rather than guessed at. A
+    wrong relink would put one book's history on another.
+  - Neither a rescan nor a forced rescan removes rows for books whose files
+    are gone. Only `POST /api/admin/rebuild` prunes, and it clears and
+    re-derives the cover cache at the same time. If you delete books from the
+    library, a rescan will still list them.
   - Forced rescan (`?force=true`): re-reads and rescores every book while
     leaving the cover cache in place
   - Full rebuild (re-read every book + clear cover cache + remove books whose files
@@ -232,7 +281,7 @@ All configuration is via environment variables.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `BOOK_PATH` | `./books` | Root of the EPUB library. |
-| `DB_PATH` | `./data/gopds.db` | SQLite cache location. Parent directories are created automatically. |
+| `DB_PATH` | `./data/gopds.db` | SQLite cache location. Parent directories are created automatically. **Back up and move the whole `data/` directory, not just the `.db` file** -- see [The data directory](#the-data-directory). |
 | `ADMIN_USERNAME` | `admin` | Admin username. |
 | `ADMIN_PASSWORD` | *(none)* | Required for authenticated features. If empty, all admin endpoints return 401. |
 | `CATEGORY_SOURCE` | `none` | How categories are derived: `path`, `subject`, `auto`, or `none`. See below. |
@@ -252,6 +301,34 @@ All configuration is via environment variables.
 | `LISTEN_ADDR` | `:8880` | Address the HTTP server binds to. |
 
 The server listens on port `8880` by default (see `LISTEN_ADDR`).
+
+### What gopds reads, and in what order
+
+gopds reads two things: **the metadata inside each EPUB, and the names of the
+files and folders around it.** Nothing else. It does not require a metadata
+server, it does not read another application's database, and it will not stop
+working because a service it never needed is down. External lookups --
+Wikidata, Wikipedia, OpenLibrary, Google Books -- are only ever consulted when
+you ask for one, they only ever *propose*, and nothing is written without you
+applying it.
+
+**The file's own metadata wins.** Everything below is what happens when the
+metadata is absent, or when the question is one metadata does not answer:
+
+| decision | metadata | what the layout contributes |
+| --- | --- | --- |
+| title | `dc:title`, or the element refined as `title-type: main` | nothing; a title parsed out of a filename is only used when there is no usable metadata at all |
+| author | `dc:creator` | when a file names no author, one is taken from an `<Author>/<Title>/book.epub` layout rather than left blank |
+| series | the EPUB 3 collection, then `calibre:series` | when neither is present, a series the filename names is **proposed** for review -- never written on its own |
+| cover | the image the package document declares, then the best image inside the book | a sibling `cover.jpg` is used only when it beats the book's own artwork, and never against an explicit declaration |
+| category | `dc:subject` | `CATEGORY_SOURCE=path` derives it from the folders instead; `auto` falls back to them |
+| identity | -- | a book that moves is recognised by its trailing path segments, so it keeps its id |
+
+So the layout matters, but only as a fallback and only where it is written down
+here. It is a convenience for libraries that are organised that way, not a
+requirement: a flat directory of EPUBs with good metadata indexes perfectly
+well, and a beautifully organised tree of files with empty metadata will lean
+on the layout for everything it can.
 
 ### Category sources
 
@@ -307,6 +384,42 @@ Important:
   under the working directory (`/app`), even if `DB_PATH` points elsewhere.
 - If you want EPUB metadata/cover writes, the books volume must be writable too.
 - If `ADMIN_PASSWORD` is empty, admin-protected editing features are unavailable.
+
+## The data directory
+
+`data/` holds two things, and they belong together:
+
+```
+data/gopds.db      the catalogue: book rows, quality scores, review flags,
+                   locks, enrichment proposals
+data/covers/       the cover cache: one extracted JPEG per book id
+```
+
+**Copying or restoring only `gopds.db` produces a library that looks broken and
+is not.** The catalogue is complete, every book is listed and downloadable, but
+the covers are gone -- and because the catalogue says every book has already
+been scanned, an incremental scan skips them all and never re-extracts any
+artwork. On a 3,836-book library this served 70 covers and left the rest blank.
+
+The cache is **derived data**: every cover came out of an EPUB that is still in
+the library. It does not need backing up, and losing it costs only the time to
+rebuild:
+
+```bash
+curl -b cookies .../api/admin/covers/cache          # books / cached / missing
+curl -b cookies -X POST .../api/admin/covers/fill   # extract the missing ones
+```
+
+`covers/fill` touches only books with no cached cover and never overwrites one
+that exists. It writes the cache and never a book, so unlike anything that
+edits a package document it is safe to run whenever. A startup warning now
+reports a cache that has plainly gone missing rather than leaving it to be
+noticed in the interface.
+
+The catalogue is the part worth backing up, and at a few megabytes it is cheap
+to snapshot often. Keep that copy on a different filesystem from the library
+itself -- a backup on the same volume protects against software and not against
+hardware.
 
 ## OPDS Endpoints
 
@@ -433,7 +546,10 @@ which yields author `Isaac Asimov`, series `R Daneel Olivaw` #3, and title `The
 Robots of Dawn`.
 
 When a file's own metadata names no author at all, one is derived from an
-`<Author>/<Title>/book.epub` library layout instead of being left blank.
+`<Author>/<Title>/book.epub` library layout instead of being left blank -- the
+folder names the author more reliably than parsing a filename does. This is a
+fallback and only a fallback; see
+[What gopds reads, and in what order](#what-gopds-reads-and-in-what-order).
 
 When an EPUB lists several creators, the first author is used, not illustrators
 or translators. Anything normalization cannot decide with certainty -- multi-author
@@ -542,9 +658,48 @@ curl -X PATCH .../api/books/82/metadata \
   -d '{"subjects":["Science Fiction","Adventure"]}'
 ```
 
-`PUT /api/books/{id}/metadata` is a **full replace**: a field you omit is
-cleared, and `title` is required. Prefer `PATCH` unless you genuinely hold the
-whole record.
+`PUT` and `PATCH /api/books/{id}/metadata` obey one rule: **what you send is
+what may change.**
+
+| what the body does with a field | what happens to it |
+| --- | --- |
+| omits it | left exactly as it is |
+| sends text | that value is written |
+| sends `""` | the element is removed (except `title`, which is refused) |
+| sends a list (`subjects`, `authors`, `identifiers`) | that list replaces the whole set, and may be shorter |
+
+`authors` is how you add, rename or drop a co-author: it is the authoritative
+contributor list. Sending the single `author` field instead rewrites the
+primary `dc:creator` and leaves every other one alone, which is why dropping a
+co-author needs the list. An empty `authors` list is refused rather than
+obeyed -- a book with no author at all is not a state worth reaching.
+
+```bash
+# changes the series; every other field is untouched
+curl -X PUT .../api/books/82/metadata -d '{"series":"Pern","series_index":"1"}'
+
+# prunes three subjects down to one
+curl -X PUT .../api/books/82/metadata -d '{"subjects":["Science Fiction"]}'
+
+# removes the publisher, deliberately
+curl -X PATCH .../api/books/82/metadata -d '{"publisher":""}'
+```
+
+That rule used not to exist. Absent and empty decoded identically, so a caller
+sending only a title and author wiped `dc:description`, `dc:language`,
+`dc:date` and `dc:publisher` with a `200 OK`. Omission cannot destroy anything
+now, on either verb or in the writer underneath them -- an empty field is read
+as "the caller had nothing to say about this", never as "delete it".
+
+A field you **did** send is the only thing that can lose elements, and only
+down to the number of values you sent. Everything else is held to a strict
+no-loss rule by the write guard: a rewrite that would drop an element, strip an
+`opf:` attribute or collapse two values into one on a field you never mentioned
+is refused outright and the file is left untouched. Clearing `publisher` does
+not license losing a `dc:date` in the same write.
+
+`PATCH` is still the better choice when you hold only part of a record: it
+reads the rest back from the file and reports what changed.
 
 ### Repeated fields
 

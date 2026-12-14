@@ -11,6 +11,7 @@ package normalize
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -390,6 +391,44 @@ const maxSeriesPrefixWords = 6
 // Title strips trailing series annotations from a title and returns them as
 // structured series fields. Existing series values take precedence: this only
 // fills gaps, it never overwrites data the EPUB already declared.
+// editionMarkerRe matches a publishing-stage marker tacked onto a title.
+//
+// "A Beautiful Friendship-ARC" is an Advance Reader Copy of a novel called
+// A Beautiful Friendship. The suffix describes the copy, not the work, and it
+// is what made the series lookup miss the book entirely -- no catalogue lists
+// a novel by that name. Five books in a 3,840-book library carry one.
+//
+// The marker is only removed from the END of the title, and only as its own
+// word: "Arcadia" and "The Lost Arc" keep their names.
+// The bare form requires a hyphen, underscore, dash or bracket in front of it,
+// never a plain space: "Raiders of the Lost Arc" is a title whose last word is
+// Arc, and an earlier version of this took that word away. The spelled out
+// markers are unambiguous enough to allow a space.
+//
+// "eARC" is the electronic Advance Reader Copy and is just as common -- eleven
+// books in a 3,840-book library carry one, in four different shapes:
+// "Beginnings-eARC", "Uncompromising Honor - eARC", "Queen of Wands-eARC" and
+// "Islands of Rage and Hope (eARC)". The optional e must not make the pattern
+// looser anywhere else: "Acorna's Search" and "In Search of the Tomorrow" both
+// contain the letters e-a-r-c and must keep their names.
+var editionMarkerRe = regexp.MustCompile(`(?i)(?:` +
+	`[\-–—_]+\s*e?-?arc\s*$` + `|` +
+	`[\s\-–—_]*[(\[]\s*e?-?arc\s*[)\]]\s*$` + `|` +
+	`[\s\-–—_]*[(\[]?\s*(?:uncorrected proof|advance read(?:er|ing) copy|galley)\s*[)\]]?\s*$` +
+	`)`)
+
+// StripEditionMarker removes a trailing ARC or proof marker from a title. The
+// EPUB is not touched: this is how the title is read, not what is written.
+func StripEditionMarker(title string) string {
+	out := editionMarkerRe.ReplaceAllString(title, "")
+	if strings.TrimSpace(out) == "" {
+		// The whole title was the marker. Keep what we were given rather than
+		// leave a book with no title at all.
+		return title
+	}
+	return strings.TrimSpace(out)
+}
+
 func Title(raw, existingSeries, existingIndex string) TitleResult {
 	original := strings.TrimSpace(raw)
 	if original == "" {
@@ -397,9 +436,20 @@ func Title(raw, existingSeries, existingIndex string) TitleResult {
 	}
 
 	res := TitleResult{
-		Title:       collapseSpace(original),
+		Title:       collapseSpace(StripEditionMarker(original)),
 		Series:      sanitizeSeriesName(existingSeries),
 		SeriesIndex: strings.TrimSpace(existingIndex),
+	}
+
+	// A volume number stuck on the end of the series name belongs in the
+	// index. The recorded index is only overwritten when it looks like a
+	// value nobody chose: a book that really is volume 1 of "The Demon Cycle
+	// 01" loses nothing, and one that carries a deliberate index keeps it.
+	if name, vol, ok := splitPaddedVolume(res.Series); ok {
+		res.Series = sanitizeSeriesName(name)
+		if isDefaultSeriesIndex(res.SeriesIndex) {
+			res.SeriesIndex = vol
+		}
 	}
 
 	if m := seriesWithNameRe.FindStringSubmatch(res.Title); m != nil {
@@ -491,6 +541,41 @@ func splitSeriesPrefix(title string) (name, index, rest string, ok bool) {
 // sanitizeSeriesName rejects series values that are really genre labels.
 // Some EPUBs put "Horror" or "Fantasy" in calibre:series, which would render
 // as a nonsense series card grouping unrelated books together.
+// paddedVolumeInSeriesName matches a series name with a zero-padded volume
+// number stuck on the end: "BLACK 05", "The Demon Cycle 01".
+//
+// The padding is the whole signal. Real series names do end in numbers --
+// Babylon 5, Area 51, Apollo 13 -- but nobody writes Babylon 05, because a
+// leading zero exists to make volumes sort. Four Russell Blake books arrived
+// with calibre:series "BLACK 01", "BLACK 03", "BLACK 04" and "BLACK 05" and an
+// index of 1.0 on every one, so one four-volume series became four one-book
+// series, each numbered 1.
+var paddedVolumeInSeriesName = regexp.MustCompile(`^(.*\S)[\s\-_#]+(0\d{1,2})$`)
+
+// splitPaddedVolume pulls that number out, returning the series name and the
+// volume. It leaves a name with no padded number alone.
+func splitPaddedVolume(name string) (string, string, bool) {
+	m := paddedVolumeInSeriesName.FindStringSubmatch(strings.TrimSpace(name))
+	if m == nil {
+		return name, "", false
+	}
+	n, err := strconv.Atoi(m[2])
+	if err != nil || n <= 0 {
+		return name, "", false
+	}
+	return strings.TrimSpace(m[1]), strconv.Itoa(n), true
+}
+
+// isDefaultSeriesIndex reports whether an index looks like a value nobody
+// chose. A packager that puts the volume in the name tends to leave this at 1.
+func isDefaultSeriesIndex(index string) bool {
+	switch strings.TrimSpace(index) {
+	case "", "0", "1", "1.0", "01":
+		return true
+	}
+	return false
+}
+
 func sanitizeSeriesName(raw string) string {
 	name := collapseSpace(raw)
 	if name == "" {

@@ -3,6 +3,7 @@
 package web
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -73,12 +74,18 @@ type metadataIntent struct {
 
 // resolveMetadataIntent diffs a desired end state against the live file.
 //
-// Callers build the end state themselves (full replace for PUT, live-merged
-// for PATCH); this records the diff and refuses a write that would blank the
-// title, which is the one field an EPUB cannot do without.
+// Both verbs build the end state the same way -- the fields the request sent,
+// merged over what the file already holds. This records the diff and refuses a
+// write that would blank the title, the one field an EPUB cannot do without.
 func resolveMetadataIntent(bookID int, live *scanner.EPUBMetadata, want scanner.MetadataUpdate, dryRun bool) (*metadataIntent, error) {
 	if strings.TrimSpace(want.Title) == "" {
 		return nil, fmt.Errorf("title cannot be empty")
+	}
+	// An explicitly empty author list would leave the book claiming no author
+	// at all. The writer ignores it, which means a caller asking for that gets
+	// a 200 and no change -- so say no instead of pretending.
+	if n, declared := want.DeclaredCount("creator"); declared && n == 0 {
+		return nil, fmt.Errorf("author list cannot be empty: send the authors to keep, or omit the field to leave it alone")
 	}
 	if strings.TrimSpace(want.Creator) == "" && len(want.Creators) == 0 {
 		want.Creator = "Unknown Author"
@@ -109,9 +116,48 @@ func resolveMetadataIntent(bookID int, live *scanner.EPUBMetadata, want scanner.
 
 // commitMetadata writes the resolved intent to the EPUB and refreshes the
 // cache rows that derive from it. A dry run returns the report untouched.
+// errScanRunning means a library scan holds the writer that a metadata write
+// needs for its cache update.
+//
+// A scan of a real library runs for minutes and SQLite has one writer, so a
+// write attempted during one gets SQLITE_BUSY on the cache update -- AFTER the
+// EPUB has already been rewritten. That was observed on a forced rescan: 19
+// consecutive requests returned "Failed to update EPUB metadata" while the
+// file advanced from Contention 1 to Contention 20 and the database stayed at
+// Contention 1. The caller was told it failed, the file says otherwise, and
+// the catalogue served the stale value with no sign anything was wrong.
+//
+// So a write that cannot finish is not started.
+var errScanRunning = errors.New("a library scan is running and holds the metadata cache; the EPUB was not touched")
+
+// cacheStaleError is the honest report of a half-applied write: the file
+// changed, the cache did not. It cannot be reported as a plain failure,
+// because the file is not what it was.
+type cacheStaleError struct{ err error }
+
+func (e cacheStaleError) Error() string {
+	return "the EPUB was written but the metadata cache was not updated (" + e.err.Error() +
+		"); the file is correct and the catalogue is stale -- run POST /api/admin/rescan?force=true to reconcile"
+}
+
+func (e cacheStaleError) Unwrap() error { return e.err }
+
+// scanRunning reports whether a scan or rebuild currently holds the writer.
+func (s *Server) scanRunning() bool {
+	s.rebuildMu.Lock()
+	defer s.rebuildMu.Unlock()
+	return s.rebuildState.Running
+}
+
 func (s *Server) commitMetadata(book *database.Book, bookPath string, intent *metadataIntent) (*scanner.EPUBMetadata, error) {
 	if intent.report.DryRun {
 		return nil, nil
+	}
+
+	// Checked before the file is touched, not after: the cache update cannot
+	// be rolled back out of a rewritten EPUB.
+	if s.scanRunning() {
+		return nil, errScanRunning
 	}
 
 	before, _ := os.Stat(bookPath)
@@ -153,14 +199,14 @@ func (s *Server) commitMetadata(book *database.Book, bookPath string, intent *me
 
 	modTime := after.ModTime()
 	if err := s.db.UpdateBookMetadata(book.ID, title, author, description, modTime); err != nil {
-		return meta, fmt.Errorf("update metadata cache: %w", err)
+		return meta, cacheStaleError{fmt.Errorf("update metadata cache: %w", err)}
 	}
 	if err := s.db.UpdateBookSeries(book.ID, series, seriesIndex, modTime); err != nil {
-		return meta, fmt.Errorf("update series cache: %w", err)
+		return meta, cacheStaleError{fmt.Errorf("update series cache: %w", err)}
 	}
 	category, subcategory := scanner.BookCategories(libraryRootPath(), bookPath, subjects)
 	if err := s.db.UpdateBookCategory(book.ID, category, subcategory, modTime); err != nil {
-		return meta, fmt.Errorf("update category cache: %w", err)
+		return meta, cacheStaleError{fmt.Errorf("update category cache: %w", err)}
 	}
 	if category != book.Category || subcategory != book.Subcategory {
 		intent.report.Changed["category"] = fieldChange{

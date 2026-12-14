@@ -44,6 +44,8 @@ type QualityInput struct {
 	CoverHeight int
 	AuthorFlag  string
 	TitleFlag   string
+	// Languages is every dc:language the file declares.
+	Languages []string
 }
 
 // QualityResult is the score plus the reasons it is not 100.
@@ -55,11 +57,16 @@ type QualityResult struct {
 // Additional review flags raised by scoring rather than by parsing.
 const (
 	ReviewNoDescription = "no_description"
-	ReviewThinCover     = "thin_cover"
-	ReviewNoCover       = "no_cover"
-	ReviewNoCategory    = "no_category"
-	ReviewNoIdentifier  = "no_identifier"
-	ReviewBadCover      = "bad_cover"
+	// ReviewLanguageAmbiguous marks a file whose dc:language elements
+	// disagree, so the language it reports cannot be trusted. A stock Calibre
+	// template leaves a stray value behind, and taking the spec-primary first
+	// element then reports an English book as Arabic.
+	ReviewLanguageAmbiguous = "language_ambiguous"
+	ReviewThinCover         = "thin_cover"
+	ReviewNoCover           = "no_cover"
+	ReviewNoCategory        = "no_category"
+	ReviewNoIdentifier      = "no_identifier"
+	ReviewBadCover          = "bad_cover"
 )
 
 // Score rates a book 0-100 on metadata completeness. It is a pure function so
@@ -94,6 +101,9 @@ func Score(in QualityInput) QualityResult {
 		res.Score += WeightAuthor
 	} else if in.AuthorFlag != "" {
 		res.Flags = append(res.Flags, in.AuthorFlag)
+	}
+	if distinctStrings(in.Languages) > 1 {
+		res.Flags = append(res.Flags, ReviewLanguageAmbiguous)
 	}
 
 	if strings.TrimSpace(in.Category) != "" {
@@ -165,4 +175,15 @@ func ImageDimensions(raw []byte) (int, int) {
 		return 0, 0
 	}
 	return cfg.Width, cfg.Height
+}
+
+// distinctStrings counts unique non-empty values.
+func distinctStrings(vals []string) int {
+	seen := map[string]struct{}{}
+	for _, v := range vals {
+		if v = strings.TrimSpace(v); v != "" {
+			seen[v] = struct{}{}
+		}
+	}
+	return len(seen)
 }

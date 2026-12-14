@@ -301,6 +301,34 @@ func (db *DB) UpdateBookPath(id int, path string) error {
 	return err
 }
 
+// BookPathIndex is one book's id and recorded paths, read once so a scan can
+// recognise a file that moved without a query per book.
+type BookPathIndex struct {
+	ID      int
+	Path    string
+	RelPath string
+}
+
+// AllBookPaths lists every book's id, path and relative path. A scan reads it
+// once: the alternative is a full-table lookup for every new file, and a first
+// scan of a large library is nothing but new files.
+func (db *DB) AllBookPaths() ([]BookPathIndex, error) {
+	rows, err := db.conn.Query(`SELECT id, path, coalesce(rel_path,'') FROM books`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []BookPathIndex{}
+	for rows.Next() {
+		var r BookPathIndex
+		if err := rows.Scan(&r.ID, &r.Path, &r.RelPath); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 // RelinkMovedBookTx points an existing row at newPath when the library has
 // been mounted somewhere else: a row with the same relative path whose old
 // file no longer exists is the same book. Keeping the row keeps its id, and
