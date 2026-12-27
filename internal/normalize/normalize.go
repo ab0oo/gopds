@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // Review flags describing why a value could not be safely normalized.
@@ -35,12 +36,12 @@ var (
 	writingAsRe   = regexp.MustCompile(`(?i)writing as`)
 	hasDigitRe    = regexp.MustCompile(`\d`)
 	seriesJunkRe  = regexp.MustCompile(`\s-\s|\(`)
-	allCapsWordRe = regexp.MustCompile(`[A-Z]{4,}`)
-	initialRe     = regexp.MustCompile(`^[A-Z]\.?$`)
+	allCapsWordRe = regexp.MustCompile(`\p{Lu}{4,}`)
+	initialRe     = regexp.MustCompile(`^\p{Lu}\.?$`)
 	whitespaceRe  = regexp.MustCompile(`\s+`)
 	// A single field that is nothing but 2-4 capitals, optionally
 	// period-separated: "J.R.R.", "JRR", "J.N.", "S.A.".
-	initialRunRe = regexp.MustCompile(`^(?:[A-Z]\.?){2,4}$`)
+	initialRunRe = regexp.MustCompile(`^(?:\p{Lu}\.?){2,4}$`)
 	// Punctuation left stuck to a name by a careless export: "Piers Anthony.",
 	// "Naomi Novik;", "Norton, Andre;".
 	trailingJunkRe     = regexp.MustCompile(`[\s;:,.]+$`)
@@ -71,9 +72,7 @@ func Author(raw string) AuthorResult {
 
 	// A creator that is entirely digits or punctuation is corrupt metadata,
 	// not a name. Seen in the wild as author="3".
-	if !strings.ContainsFunc(original, func(r rune) bool {
-		return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
-	}) {
+	if !strings.ContainsFunc(original, unicode.IsLetter) {
 		return AuthorResult{Value: original, Flag: ReviewAuthorSuspect}
 	}
 
@@ -165,7 +164,7 @@ func canonicalizeInitials(s string) string {
 			// "Philip K Dick", or each letter of "J R R Tolkien". Only
 			// interior fields qualify -- a trailing single letter is more
 			// likely to be a surname than an initial.
-			if len(core) == 1 && core[0] >= 'A' && core[0] <= 'Z' && i < len(fields)-1 {
+			if runes := []rune(core); len(runes) == 1 && unicode.IsUpper(runes[0]) && i < len(fields)-1 {
 				fields[i] = core + "."
 				if trailingComma {
 					fields[i] += ","
@@ -183,7 +182,7 @@ func canonicalizeInitials(s string) string {
 		}
 		letters := []string{}
 		for _, r := range core {
-			if r >= 'A' && r <= 'Z' {
+			if unicode.IsUpper(r) {
 				letters = append(letters, string(r)+".")
 			}
 		}
@@ -208,14 +207,7 @@ func fixAllLower(s string) string {
 	if s == "" || s != strings.ToLower(s) {
 		return s
 	}
-	hasLetter := false
-	for _, r := range s {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
-			hasLetter = true
-			break
-		}
-	}
-	if !hasLetter {
+	if !strings.ContainsFunc(s, unicode.IsLower) {
 		return s
 	}
 	fields := strings.Fields(s)
@@ -329,8 +321,8 @@ func titleWord(w string) string {
 	runes := []rune(lower)
 	upperNext := true
 	for i, r := range runes {
-		if upperNext && r >= 'a' && r <= 'z' {
-			runes[i] = r - 32
+		if upperNext && unicode.IsLetter(r) {
+			runes[i] = unicode.ToUpper(r)
 			upperNext = false
 			continue
 		}
@@ -345,11 +337,7 @@ func titleWord(w string) string {
 		}
 		upperNext = false
 	}
-	out := string(runes)
-	if strings.HasPrefix(lower, "mc") && len(out) > 2 {
-		out = out[:2] + strings.ToUpper(out[2:3]) + out[3:]
-	}
-	return out
+	return string(runes)
 }
 
 func collapseSpace(s string) string {
@@ -650,7 +638,7 @@ func phraseIsAuthor(phrase, author string) bool {
 func nameTokens(s string) map[string]struct{} {
 	out := map[string]struct{}{}
 	for _, w := range strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
-		return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9')
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
 	}) {
 		if w != "" {
 			out[w] = struct{}{}

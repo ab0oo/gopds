@@ -176,3 +176,94 @@ func TestSeriesNameRejectsGenres(t *testing.T) {
 		}
 	}
 }
+
+func TestAuthorNonLatinScripts(t *testing.T) {
+	cases := []struct {
+		in       string
+		want     string
+		wantFlag string
+	}{
+		// Cyrillic
+		{"Фёдор Достоевский", "Фёдор Достоевский", ""},
+		{"Достоевский, Фёдор", "Фёдор Достоевский", ""},
+		{"А.С. Пушкин", "А. С. Пушкин", ""},
+		{"А С Пушкин", "А. С. Пушкин", ""},
+		{"Пушкин, А.С.", "А. С. Пушкин", ""},
+		{"ДОСТОЕВСКИЙ, ФЁДОР", "Фёдор Достоевский", ""},
+		{"фёдор достоевский", "Фёдор Достоевский", ""},
+		{"ДОСТОЕВСКИЙ ФЁДОР", "Достоевский Фёдор", ReviewAuthorAmbiguous},
+		// Greek
+		{"Νίκος Καζαντζάκης", "Νίκος Καζαντζάκης", ""},
+		{"Καζαντζάκης, Νίκος", "Νίκος Καζαντζάκης", ""},
+		// Caseless scripts (Japanese, Chinese, Korean, Arabic, Hebrew, Devanagari)
+		{"村上春樹", "村上春樹", ""},
+		{"村上 春樹", "村上 春樹", ""},
+		{"刘慈欣", "刘慈欣", ""},
+		{"李 白", "李 白", ""},
+		{"한강", "한강", ""},
+		{"한 강", "한 강", ""},
+		{"نجيب محفوظ", "نجيب محفوظ", ""},
+		{"עמוס עוז", "עמוס עוז", ""},
+		{"मुंशी प्रेमचंद", "मुंशी प्रेमचंद", ""},
+		// Accented Latin
+		{"Émile Zola", "Émile Zola", ""},
+		{"ZOLA, ÉMILE", "Émile Zola", ""},
+		{"ÉMILE ZOLA", "Émile Zola", ReviewAuthorAmbiguous},
+		{"łukasz orbitowski", "Łukasz Orbitowski", ""},
+		// Genuine junk (digits, punctuation, symbols) must still be flagged suspect
+		{"3", "3", ReviewAuthorSuspect},
+		{"12345", "12345", ReviewAuthorSuspect},
+		{"---", "---", ReviewAuthorSuspect},
+		{"...", "...", ReviewAuthorSuspect},
+		{"?!@#", "?!@#", ReviewAuthorSuspect},
+		{"📚", "📚", ReviewAuthorSuspect},
+	}
+	for _, c := range cases {
+		got := Author(c.in)
+		if got.Value != c.want || got.Flag != c.wantFlag {
+			t.Errorf("Author(%q) = (%q, flag=%q), want (%q, flag=%q)",
+				c.in, got.Value, got.Flag, c.want, c.wantFlag)
+		}
+		if c.wantFlag == "" {
+			again := Author(got.Value)
+			if again.Value != got.Value || again.Flag != "" {
+				t.Errorf("Author(%q) not idempotent: second pass = (%q, flag=%q)",
+					c.in, again.Value, again.Flag)
+			}
+		}
+	}
+}
+
+func TestTitleAndStripAuthorNonLatin(t *testing.T) {
+	titleCases := []struct {
+		in   string
+		want string
+	}{
+		{"Преступление и наказание", "Преступление и наказание"},
+		{"ВОЙНА И МИР", "Война И Мир"},
+		{"ノルウェイの森", "ノルウェイの森"},
+		{"三体", "三体"},
+		{"채식주의자", "채식주의자"},
+		{"أولاد حارتنا", "أولاد حارتنا"},
+	}
+	for _, c := range titleCases {
+		got := Title(c.in, "", "")
+		if got.Title != c.want || got.Flag != "" {
+			t.Errorf("Title(%q) = (%q, flag=%q), want (%q, flag=\"\")",
+				c.in, got.Title, got.Flag, c.want)
+		}
+	}
+
+	stripCases := []struct {
+		title, author, want string
+	}{
+		{"Фёдор Достоевский - Преступление и наказание", "Фёдор Достоевский", "Преступление и наказание"},
+		{"Преступление и наказание - Издание второе", "Фёдор Достоевский", "Преступление и наказание - Издание второе"},
+		{"José Saramago - Ensaio sobre a Cegueira", "José Saramago", "Ensaio sobre a Cegueira"},
+	}
+	for _, c := range stripCases {
+		if got := StripAuthorFromTitle(c.title, c.author); got != c.want {
+			t.Errorf("StripAuthorFromTitle(%q, %q) = %q, want %q", c.title, c.author, got, c.want)
+		}
+	}
+}
